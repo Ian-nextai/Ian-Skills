@@ -5,7 +5,7 @@
 #### Ian 的 Skill 集合，自己在用的都开源在这里
 
 [![AgentSkills](https://img.shields.io/badge/AgentSkills-Standard-8B5CF6?style=flat-square)](https://agentskills.io)
-[![Skills](https://img.shields.io/badge/Skills-4-10B981?style=flat-square)](#-skills)
+[![Skills](https://img.shields.io/badge/Skills-5-10B981?style=flat-square)](#-skills)
 ![Codex](https://img.shields.io/badge/Codex-Skill-10B981?style=flat-square&logo=openai&logoColor=white)
 ![License](https://img.shields.io/badge/License-MIT-3B82F6?style=flat-square)
 
@@ -23,6 +23,7 @@
 | 🗂 [**amz-real-fba-inventory-unnarf**](#-amz-real-fba-inventory-unnarf真实-fba-库存--排除远程配送) | 按站点导出排除 NARF 的真实本地仓 FBA 库存 |
 | 🔧 [**amz-automotive-parts-fitment2keyword**](#-amz-automotive-parts-fitment2keyword汽车配件关键词组合生成器) | 汽车适配表展开成电商关键词矩阵 |
 | 🔍 [**ian-search**](#-ian-search批量信息检索与补全) | 批量网页检索、供应商/展会信息清洗与单表补全 |
+| 🕷 [**site-scraping**](#-site-scraping带反爬站点的批量抓取) | 逆向网站内部 API，绕验证码，并发抓取并验真 |
 
 ---
 
@@ -182,6 +183,51 @@
 > ⚠️ 已做脱敏：公开示例只使用占位公司名、保留域名和本地端口占位符。不要在实际使用脚本时把 API Key、Cookie、手机号或客户数据写回仓库。
 
 → [SKILL.md](./ian-search/SKILL.md) · [来源优先级](./ian-search/references/merge-priority.md) · [搜索源手册](./ian-search/references/sources.md)
+
+</td></tr>
+<tr><td>
+
+### 🕷 site-scraping（带反爬站点的批量抓取）
+
+> *"抓回来的数据有一半是错的，而且不会报错——这个 skill 教你怎么看出来。"*
+
+面向有验证码、JS 渲染、会话绑定的商业站点：不硬刚反爬，而是**当成真实浏览器去用它自己的接口**。
+
+**四步流程**
+
+| 步骤 | 做法 |
+| --- | --- |
+| 1 找接口 | DevTools → Network → 操作页面 → 找到背后的 JSON 端点 |
+| 2 建会话 | Playwright 持久化 profile + `--disable-blink-features=AutomationControlled` |
+| 3 并发 | `page.evaluate` 里 `Promise.all`，8 并发实测 345–380 查询/分钟（串行仅 ~40） |
+| 4 验真 | 字段缺失率、名称匹配、年份校验三道筛 |
+
+**最有价值的一条经验**
+
+RockAuto 返回的每条记录都有 `car_code`。实测 5,713 条匹配记录中 1,585 条（28%）为空。按年份是否正确来验：
+
+| `car_code` | 年份在 ±2 年内 |
+| --- | --- |
+| 非空 | 4,128 / 4,128 = **100%** |
+| 空 | 449 / 1,430 = **31%** |
+
+**`car_code` 为空 = 模糊名称命中，整条不可信。** 这类记录长得和正常记录一模一样，不丢会让整批结果出现约三成隐性错误。
+
+推广：任何可选字段如果缺失率异常高，先假设「缺失 = 不可信」，再用已知正确样本反向验证。
+
+**其余常见坑**
+
+- `payload` 要 `JSON.stringify` 两次，传对象不报错但返回空
+- 在 `about:blank` 上 fetch 全部返回空，必须先 `goto` 目标域名
+- 一次查询返回的是该车型**全代际**，不是查询年份——按车型聚合，别逐条比年份
+- 同名不同车：`VW Gol` ≠ `VW Golf`、`MG GS` ≠ `Lexus GS`、`BMW C 400 GT`（摩托）≠ `BMW 430i`
+- **目录收录 ≠ 当地销售**：RockAuto 收录 LADA，不代表它在北美卖过
+
+内置两个脚本：`ra_session.py`（会话 + 并发查询模板）、`validate_matches.py`（匹配结果验真），后者在真实 4,853 条查询上实测跑通，可信率 69%，其中 12% 是正确丢弃的模糊命中。
+
+> ⚠️ 需要 Python 3.9+ 与 `playwright`（`pip install playwright && playwright install chromium`）。只抓公开数据，控制频率，不写入任何账号、Cookie 或代理凭据。
+
+→ [SKILL.md](./site-scraping/SKILL.md) · [RockAuto 接口参考](./site-scraping/references/rockauto-api.md) · [踩坑记录](./site-scraping/references/pitfalls.md)
 
 </td></tr>
 </table>

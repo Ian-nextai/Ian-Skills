@@ -1,0 +1,4 @@
+interface:
+  display_name: "网站批量抓取"
+  short_description: "逆向网站内部 API，用持久化浏览器会话绕验证码、页面内并发提速，并验真抓回来的数据。"
+  default_prompt: "使用 $site-scraping 抓取目标站点的结构化数据；先开 DevTools 找内部接口，建立持久化会话，页面内并发查询，最后用 car_code/名称匹配规则验真，明确区分可信与不可信记录。"
