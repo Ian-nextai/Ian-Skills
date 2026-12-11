@@ -5,7 +5,7 @@
 #### Ian 的 Skill 集合，自己在用的都开源在这里
 
 [![AgentSkills](https://img.shields.io/badge/AgentSkills-Standard-8B5CF6?style=flat-square)](https://agentskills.io)
-[![Skills](https://img.shields.io/badge/Skills-5-10B981?style=flat-square)](#-skills)
+[![Skills](https://img.shields.io/badge/Skills-6-10B981?style=flat-square)](#-skills)
 ![Codex](https://img.shields.io/badge/Codex-Skill-10B981?style=flat-square&logo=openai&logoColor=white)
 ![License](https://img.shields.io/badge/License-MIT-3B82F6?style=flat-square)
 
@@ -24,6 +24,7 @@
 | 🔧 [**amz-automotive-parts-fitment2keyword**](#-amz-automotive-parts-fitment2keyword汽车配件关键词组合生成器) | 汽车适配表展开成电商关键词矩阵 |
 | 🔍 [**ian-search**](#-ian-search批量信息检索与补全) | 批量网页检索、供应商/展会信息清洗与单表补全 |
 | 🕷 [**site-scraping**](#-site-scraping带反爬站点的批量抓取) | 逆向网站内部 API，绕验证码，并发抓取并验真 |
+| 🔗 [**cf-share**](#-cf-share临时公网分享链接) | 本地文件十秒变临时公网下载链接 |
 
 ---
 
@@ -228,6 +229,40 @@ RockAuto 返回的每条记录都有 `car_code`。实测 5,713 条匹配记录�
 > ⚠️ 需要 Python 3.9+ 与 `playwright`（`pip install playwright && playwright install chromium`）。只抓公开数据，控制频率，不写入任何账号、Cookie 或代理凭据。
 
 → [SKILL.md](./site-scraping/SKILL.md) · [RockAuto 接口参考](./site-scraping/references/rockauto-api.md) · [踩坑记录](./site-scraping/references/pitfalls.md)
+
+</td></tr>
+<tr><td>
+
+### 🔗 cf-share（临时公网分享链接）
+
+> *"聊天工具发不了附件，就把文件变成一条十秒有效的下载链接。"*
+
+用 Cloudflare Quick Tunnel 把本地一个文件或目录临时暴露成 `*.trycloudflare.com` 公网下载地址，适合往只能贴文本的聊天、webhook 或邮件里交付报表和图片。
+
+**四步流程**
+
+| 步骤 | 做法 |
+| --- | --- |
+| 1 隔离 | 在 `/tmp` 建独立分享目录，只把目标软链 / 复制进去，不暴露父目录 |
+| 2 起服务 | `python3 -m http.server` 只绑 `127.0.0.1`，端口默认随机 |
+| 3 建隧道 | `cloudflared tunnel --url` 指到本地端口，从日志里取出隧道域名 |
+| 4 交付 | 脚本直接输出 `SHARE_URL` 和 `CLEANUP_CMD` 两行 |
+
+**用完就销毁**
+
+脚本成功后隧道继续在后台跑，输出里的 `CLEANUP_CMD` 是 kill 掉两个进程并删临时目录。执行它，链接立即失效。
+
+**容易踩的口径**
+
+- 链接是**公开**的，拿到 URL 就能下载 —— 别分享含密钥、账号或客户隐私的文件
+- Quick Tunnel 不用 Cloudflare 账号，但域名随机、重启即变，不能当固定地址
+- 目录模式会把整个目录复制出去，分享前先清掉 `.env`、日志、备份
+- cloudflared 走 QUIC / HTTP2，设 `https_proxy` 一般无效；网络出不去时先解决出口
+- 同一台机器长期自动跑，每次生成新链接前先清理上一次的进程，否则会越积越多
+
+> ⚠️ 需要 `cloudflared`（脚本默认找 `/usr/local/bin/cloudflared`，可用 `CLOUDFLARED_BIN` 覆盖）、`python3` 与 `curl`。
+
+→ [SKILL.md](./cf-share/SKILL.md) · [脚本](./cf-share/scripts/cf-share.sh)
 
 </td></tr>
 </table>
