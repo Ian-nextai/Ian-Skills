@@ -1,0 +1,21 @@
+# 放到 A 侧（有 systemd 时）: /etc/systemd/system/target-tunnel.service
+# systemctl enable --now target-tunnel
+[Unit]
+Description=Reverse SSH tunnel to public host (127.0.0.1:10022 -> local sshd)
+After=network-online.target sshd.service
+Wants=network-online.target
+
+[Service]
+User=root
+ExecStart=/usr/bin/ssh -N -T \
+  -i /root/.ssh/tunnel_key \
+  -o IdentitiesOnly=yes -o BatchMode=yes -o ExitOnForwardFailure=yes \
+  -o ServerAliveInterval=20 -o ServerAliveCountMax=3 \
+  -o StrictHostKeyChecking=yes -o UserKnownHostsFile=/root/.ssh/known_hosts_target \
+  -R 127.0.0.1:10022:127.0.0.1:22 \
+  root@CHANGE_ME_PUBLIC_IP
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

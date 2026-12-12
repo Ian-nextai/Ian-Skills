@@ -1,0 +1,199 @@
+---
+name: reverse-ssh-tunnel
+description: 用 SSH 反向隧道让一台有公网 IP 的 Linux 主动"反向"连进无公网/仅 NAT 出站的机器（容器、局域网主机、内网服务器），从而在公网侧用 localhost:端口 直接 SSH 过去。当用户提到反向隧道、内网穿透、把内网/局域网的 SSH 暴露到公网、无公网机器远程运维、-R 转发、或容器/云沙箱（无 systemd、会被重建）里做隧道保活时使用。也覆盖"只让公网机控制内网机、内网机不得反向接触公网机"的权限隔离诉求。
+---
+
+# 公网 Linux 反向隧道连接局域网 SSH
+
+## 一句话原理
+
+**由"没有入口"的那一端主动连出去，在公网机上开一个监听口，再把该口的流量送回来。**
+
+```
+[无公网机器 A]  ──① 主动出站 SSH──>  [公网机器 B]
+  私钥 A 留在 A                     B 只存公钥 A（受限：permitlisten）
+                                   B 监听 127.0.0.1:10022
+[B]  ──② ssh -p 10022 -i keyB 127.0.0.1──>  [A 的 sshd:22]
+  私钥 B 留在 B                     A 只存公钥 B（受限：from）
+```
+
+**两把密钥、两个方向，缺一不可。** 只配一把会出现"两边都显示配置好了、实际连不上"：
+
+| 缺什么 | 具体症状 |
+|---|---|
+| 缺 ①（A 的密钥） | B 上 `ss -ltnp` 看不到 10022；A 侧日志 `Permission denied (publickey)` |
+| 缺 ②（B 的密钥） | 10022 有监听，但登录报 `Permission denied (publickey)`，A 侧 sshd 日志会写 `not from a permitted host` 或直接拒 |
+
+先读 `references/topology.md` 确认两端角色（最容易搞反的地方），再按 `references/setup.md` 逐条执行。
+
+## 最容易踩的坑（都有实测证据）
+
+1. **公钥在跨机器传递时被抄错。** base64 里 `0`/`O`、`I`/`l`、`H`/`h` 极易混淆，**改一个字符就是另一把钥匙**，
+   而 sshd 只会平静地回 `Permission denied (publickey)`。实测案例：手抄时错 3 个字符，
+   发送侧指纹 `SHA256:zvOApc…`、接收侧算出 `SHA256:e81+2N…`，两边各自"验证通过"、链路永远不通。
+   **规矩：公钥与指纹一律复制不许手打；写入后必须 `ssh-keygen -lf` 自证指纹一致**，对不上就先怀疑字节，
+   不要怀疑 sshd 配置或算法。详见 `references/troubleshooting.md` 第 1 节。
+2. **`from=` 不要加在"出站那一跳"的密钥上。** 出站方源地址是它的 NAT 出口（会变），不是 127.0.0.1。实测拒绝：
+   `Authentication tried for root with correct key but not from a permitted host (host=::1, ip=::1, required=127.0.0.1)`
+3. **`localhost` 可能解析成 `::1`，而 `-R` 只监听了 IPv4。** 所有连接与转发目标一律显式写 `127.0.0.1`；对端 `from=` 若必须写，就写 `from="127.0.0.1,::1"`。
+4. **`GatewayPorts` 保持 `no`。** 监听只在公网机的 127.0.0.1 上，本来就够用；开 `yes` 等于把内网 SSH 直接挂到公网网卡。
+5. **清理旧隧道时绝对不要用 `pkill -f "ssh ... <B_IP>"`。** 你**当前这条登录会话**的命令行里
+   同样含有 `<B_IP>`（因为你正是通过隧道 `-p 10022 ... 127.0.0.1` 进来的，
+   或正在 B 上执行命令），`pkill -f` 匹配的是完整命令行，会把自己一起杀掉：
+   结果**隧道和你唯一的入口同时消失**，且 A 侧没有别的通道可救。
+   实测一次：一条 `pkill` 后 10022/10023 双双失联，只能人工回容器重启。
+   **正确做法**：先 `pgrep -af tunnel-aliyun` 拿到 supervisor 的 PID，再 `kill <PID>`；
+   或者给脚本名加前缀用 `pgrep -f '^/bin/bash /root/tunnel'` 精确匹配。
+   不要用 `[s]sh` 的括号技巧——它对 ssh **客户端**命令行无效，因为你自己那行里就有 IP。
+6. **启动常驻进程必须脱离会话，否则窗口一关就断。** 前台 `ssh -N -R` 在终端关闭时收到 SIGHUP 即退出。
+   一律 `setsid nohup /root/tunnel.sh >/dev/null 2>&1 </dev/null &` 再 `disown`，
+   并用 `flock -n` 保证单实例（重复执行不会起第二份）。
+7. **zsh 的 bracketed paste 会污染粘贴内容。** 粘贴多行脚本时终端可能插入 `^[[200~` / `200~`，
+   导致 `zsh: bad pattern:` 且命令被拆成几段执行、静默失败。**给用户的命令一律要求逐条手动输入**，
+   或提示先执行 `unset zle_bracketed_paste` 再粘贴。
+8. **两台目标机必须用不同的 `-R` 端口。** 第二台会报 `remote port forwarding failed for listen port 10022`，
+   而 `ExitOnForwardFailure=yes` 会让它直接退出、看起来像"连不上"。约定 10022/10023/… 顺延。
+
+## 不要用这些"看起来能用"的验证方式
+
+- `-L`/`-D` 的本地监听能起来**不代表被授权**——SSH 的限制在**开通道时**才判定。必须走真实数据通路（连上去看有没有 banner / 能不能执行命令）。
+- 只看 `ss` 有没有监听，会漏掉"监听在但没有完整登录链路"的情况。最低验证标准是**在 B 上跑一条命令并拿到输出**。
+- 只看某一端的日志下结论。用**客户端 `-vv` 的三行**定位卡点最可靠：`kex: host key algorithm:` → `Server host key:` → `Authentications that can continue:`。
+  有了后两行就说明 KEX 已经成功，问题必然在认证/授权，**不可能是算法协商**。
+- 拿自己为"演示故障"而制造的日志当证据（例如在 A 上跑 `ssh -o HostKeyAlgorithms=sk-ssh-ed25519@openssh.com …` 留下的 `Their offer: sk-*`）。
+  日志每条都要能对上**时间戳 + 源端口**，对不上的不是这次故障产生的。
+
+## 分阶段工作流
+
+1. **定角色**：确认哪台有公网入口（B）、哪台是目标（A）。用 `ip -4 addr` + `curl ifconfig.me` 双确认；很多环境里"沙箱"其实就是公网那台，别照抄教程里的名字。
+2. **B 侧准备**：生成 `target_login`（B 登 A 用），把 A 的受限公钥写进 `authorized_keys`（`permitlisten="127.0.0.1:端口"`），确认 `gatewayports no`、`allowtcpforwarding yes`。
+3. **A 侧准备**：生成 `tunnel_key`（A 出站用），把 B 的公钥写进 A 的 `authorized_keys`（`from="127.0.0.1,::1"`）。
+   **两侧写入后都跑一次 `ssh-keygen -lf` 并互相比对指纹**——这是最省时间的一步，跳过后可能在"配置看起来全对"里泡一小时。
+4. **A 侧起隧道**：`ssh -N -T -o ExitOnForwardFailure=yes -R 127.0.0.1:10022:127.0.0.1:22 ...`
+5. **B 侧验证**：`ssh -p 10022 -i target_login 127.0.0.1 'hostname; id'`，并确认打印的是**对端**的 hostname。
+6. **做持久化**（见下）：这一步不做，机器一重启就得人工再拉一次。
+7. **写重建脚本并存在 B 上**：A 是容器时，重建会连脚本一起抹掉（见"易变环境"一节）。
+
+细节命令见 `references/setup.md`；受限公钥的完整选项清单见 `references/hardening.md`；
+分段排错（四段判据 + 决策树）见 `references/troubleshooting.md`。
+
+多台目标机时直接用脚本，别手抄：
+
+```bash
+# B 侧，每台跑一次
+bash scripts/b-side-onboard.sh wb1 10022
+bash scripts/b-side-onboard.sh wb2 10023
+
+# A 侧，改好顶部 4 个变量后
+setsid nohup /root/tunnel-112_124_37_78.sh >/dev/null 2>&1 </dev/null &
+disown
+tail -2 /root/tunnel-112_124_37_78.log   # 必须看到 "supervisor started pid=..."
+```
+
+脚本模板：`scripts/a-side-tunnel-multi.sh`（A 侧守护）、`scripts/b-side-onboard.sh`（B 侧开户）。
+
+## 持久化：先看对端有没有 systemd
+
+| 对端情况 | 做法 |
+|---|---|
+| 有 systemd | `Restart=always` 的 unit（模板见 `scripts/target-tunnel.service`），`systemctl enable --now` |
+| 容器内无 systemd，但 PID1 是 supervisord | 写一个 `[program:xxx]` 到它的 include 目录（模板见 `scripts/reverse-tunnel.conf`），用 XML-RPC 热加载，**不要重启 supervisord**（它常是 PID1 后代，重启会带走整个容器） |
+| 什么都没有 | `flock -n` 单实例 + `while :; do ssh ...; sleep 5; done` 的循环脚本（见 `scripts/tunnel.sh`），`setsid nohup` 拉起 |
+
+**热加载 supervisord 会连带重启某些 program group，可能把 sshd 一起带走**（实测导致隧道瞬断、报 `connect_to 127.0.0.1 port 22: failed`）。加载后等 10 秒再验证。
+
+### 持久化选型：多台目标机时的命名与隔离
+
+一台公网机对多台 A 时，按「一台一个 supervisor、一台一个端口」拆开，不要复用：
+
+| 资源 | 约定 | 为什么 |
+|---|---|---|
+| 监听口 | `10022`、`10023`、`10024`… 顺延 | 同一端口只能被一个 `-R` 占用，第二个会直接失败退出 |
+| 守护脚本 | `/root/tunnel-<B别名>-<A别名>.sh` | 名字不同才能用 `pgrep -f` 精确匹配，避免误杀 |
+| 锁文件 | `/var/run/ssh-tunnel-<A别名>.lock` | `flock` 必须按实例分锁，共用锁会让第二台静默不启动（`flock -n 9 \|\| exit 0` 直接返回 0，看起来"成功"其实没跑） |
+| 日志 | `/root/tunnel-<A别名>.log` | 混在一起排障时分不清是谁在重连 |
+
+> `flock -n ... || exit 0` 的静默退出是个隐蔽陷阱：脚本返回 0、终端没有任何输出，
+> 管理员会误以为已启动。给脚本加一行可辨识的启动日志（含 `pid`）能立刻分辨"已在运行"与"从未启动"。
+
+### 验证顺序：先端口，再数据通路
+
+```bash
+# ① 只看端口是假象
+ss -lntp | grep -E ':1002[23]\b'
+# ② 真数据通路（必须拿到对端 hostname）
+ssh -p 10022 -i ~/.ssh/target_login_1 -o BatchMode=yes \
+    -o UserKnownHostsFile=~/.ssh/known_hosts_tunnel 127.0.0.1 'hostname; id -un'
+```
+
+`hostname` 输出**必须是对端容器名**（如 `<A1 的 hostname>`），不是 `B` 自己。
+只过 ① 不过 ② 的典型原因是：`permitlisten` 端口写错、`command="/bin/false"` 生效但授权行漏了公钥、
+或 B 上 `target_login` 与 A 上授权的公钥不是一对。
+
+### 安全边界：怎么确认"目标机碰不到公网机"
+
+用户常见需求是「只让 B 控制 A，不让 A 反过来碰 B」。反向隧道本身**天然满足**这一点
+（A 只能出站开一个监听口），但要**用负向测试证明**，别只靠配置看起来对：
+
+```bash
+# 在 B 上，模拟 A 的那把隧道私钥去开 shell（应失败）
+ssh -i ~/.ssh/target_login_1 -o BatchMode=yes root@127.0.0.1 'echo SHOULD-NOT-PRINT'
+# 期望：Permission denied (publickey,password)
+
+# 再确认授权行里确实带限制
+grep -c 'command="/bin/false"' ~/.ssh/authorized_keys   # 应等于隧道密钥条数
+```
+
+三个限制缺一不可：`command="/bin/false"`（开不了 shell）、
+`permitlisten="127.0.0.1:<该端口>"`（只能开这一个口）、
+`permitopen="127.0.0.1:1"`（把 `-L` 能力占位封死）。
+`no-pty`/`no-agent-forwarding`/`no-X11-forwarding`/`no-user-rc` 一并加上。
+
+## 易变环境：容器会被重建
+
+目标端是容器/云沙箱时，重建会换 hostname、换 IP、**换 ssh host key**，还会抹掉 `/root/.ssh`、sshd 安装、supervisord 配置——
+**连你放在 A 上的重建脚本也一起没了**。所以：
+
+- **一键重建脚本必须存在 B 上**（模板：`scripts/a-side-rebuild.sh`，也可放在 B 的 `/root/tunnel/` 下），需要时贴进新容器执行；
+- 脚本要能**自动发现** supervisord 的 include 目录与 socket——它们常带 `%(ENV_XXX)s` 展开式，且该变量只存在于 PID1 环境里；
+- 重建后 A 的出站密钥是新的，要在 B 上重新追加授权行（`permitlisten` 端口不变）；
+- B 侧用独立 known_hosts 文件 + `StrictHostKeyChecking=accept-new`，别写进主 `known_hosts`；
+- 留一个一键重置入口（`ssh-keygen -R "[127.0.0.1]:10022" -f 该文件`），否则重建后直接撞 host key 变更报错。
+
+反方向（A 连 B）的 host key 通常稳定，可以用 `StrictHostKeyChecking=yes` 钉死。
+
+## 交付前自检
+
+```bash
+# B 侧
+ss -lntH | grep 10022                     # 有监听，且绑 127.0.0.1 而非 0.0.0.0
+ssh-keygen -lf /root/.ssh/authorized_keys  # 指纹必须与 A 手里那把公钥一致（复制，不许手打）
+ssh -p 10022 -i target_login 127.0.0.1 'hostname; id'   # 能执行命令，且 hostname 是对端
+# A 侧
+ps -eo pid,ppid,args | grep '[s]sh -N -T'  # 只有一个实例，ppid 指向守护进程
+# 负向（安全边界）
+ssh -i ~/.ssh/target_login 127.0.0.1 'echo SHOULD-NOT-PRINT'  # 必须 Permission denied
+```
+
+五项全过才算完成。只过前两项属于"看起来通了"。改 `authorized_keys` 之前先挂自动回滚（`references/troubleshooting.md` 第 4 节）。
+
+## 交付物：给用户的恢复手册
+
+隧道跑起来只是开始——容器一重建、或隧道一断，用户需要能**自己**恢复。
+每次交付都写一份恢复到 **B** 上的手册，至少包含：
+
+1. **判断入口**：症状 → 对应章节的对照表（无监听 / 有监听登不进 / 容器重建）
+2. **最短恢复命令**：断线重启 3 条、重建后完整步骤
+3. **不要做什么**：把踩过的坑写成"禁止操作"（例如 §5 的 `pkill -f` 自杀）
+4. **参数一览表**：端口、密钥路径、日志路径、known_hosts 路径，全部落纸
+5. **一键自检脚本**：贴上去就能跑，输出监听 + 数据通路 + sshd 设置
+
+模板见 `references/recovery-playbook.md`。
+
+## 附带的安全面
+
+反向隧道把内网 SSH 引到了公网机，公网机的安全水位就是内网机器的安全水位：
+
+- 隧道密钥一律加 `command="/bin/false"` + `no-pty` + `permitlisten` 白名单，让它**只能转发、不能开 shell**；
+- 公网机建议 `PasswordAuthentication no` + `PermitRootLogin prohibit-password`（`references/hardening.md` 有完整命令和回滚）；
+- 公网机的 22 端口常年被爆破，封禁思路见 `references/hardening.md` 的 nftables 段。

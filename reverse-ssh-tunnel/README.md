@@ -1,0 +1,29 @@
+# reverse-ssh-tunnel
+
+公网 Linux 反向隧道连接局域网 SSH 的可复用 playbook。
+
+- `SKILL.md` — 入口：原理、八个必踩的坑、分阶段流程、持久化选型、自检、交付物要求
+- `references/topology.md` — 先判定谁是公网机、谁是目标（最容易搞反）
+- `references/setup.md` — 分步命令 + 排错对照表
+- `references/recovery-playbook.md` — 给用户的恢复手册模板（断线 / 登录拒 / 容器重建三条路径）
+- `references/hardening.md` — 公网机加固（关密码登录、nftables 封禁爆破、隧道密钥最小权限）
+- `references/troubleshooting.md` — 分段排错（四段判据与决策树）+ 维护期自伤事故（`pkill` 自杀、`flock` 假成功、粘贴污染）
+- `scripts/tunnel.sh` — A 侧无 systemd 时的 flock 守护循环
+- `scripts/a-side-tunnel-multi.sh` — A 侧多目标机版守护（变量集中在顶部，锁/日志按 B 地址+端口分离）
+- `scripts/b-side-onboard.sh` — B 侧给新目标机开户（生成登录密钥、检查前置、打印 A 侧待办）
+- `scripts/reverse-tunnel.conf` — A 侧有 supervisord 时的 program 配置
+- `scripts/supervisor-reload.py` — 无 supervisorctl 时用 XML-RPC 热加载
+- `scripts/target-tunnel.service` — A 侧有 systemd 时的 unit
+- `scripts/a-side-rebuild.sh` — A 侧容器重建后的一键恢复（装在 sshd、密钥、supervisord、隧道；**要存在 B 上**）
+- `examples/case-cloudstudio-container.md` — 实战案例与七个坑
+
+适用与不适用：适合"目标机只能出站、公网机可被出站访问"的场景。
+目标机完全无出站能力时，反向隧道不成立，需换中间跳板。
+
+## 五条最省时间的原则
+
+1. **公钥一律复制、落地必须比指纹**（`ssh-keygen -lf`）。手打 base64 是本 playbook 里最高频的失败原因，而且不会有任何显式报错。
+2. **判定卡点看客户端 `-vv`，不看转述**：`kex: host key algorithm:` → `Server host key:` → `Authentications that can continue:`。后两行出现即 KEX 已成功。
+3. **动 `authorized_keys` 之前先挂自动回滚**（150 秒未确认就还原）。唯一入口写错等于把自己锁在门外。
+4. **清理进程前先 `pgrep -af`，永远不要在 `-f` 里用 IP/端口匹配**。一次 `pkill -f` 就可能把隧道和唯一的登录入口同时抹掉。
+5. **前台 `ssh -N -R` 不算部署完成**：必须 `setsid nohup ... & disown`，并且**启动日志里要能看到 pid**——没有这行日志就是从未启动。

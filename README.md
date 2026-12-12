@@ -5,7 +5,7 @@
 #### Ian 的 Skill 集合，自己在用的都开源在这里
 
 [![AgentSkills](https://img.shields.io/badge/AgentSkills-Standard-8B5CF6?style=flat-square)](https://agentskills.io)
-[![Skills](https://img.shields.io/badge/Skills-6-10B981?style=flat-square)](#-skills)
+[![Skills](https://img.shields.io/badge/Skills-7-10B981?style=flat-square)](#-skills)
 ![Codex](https://img.shields.io/badge/Codex-Skill-10B981?style=flat-square&logo=openai&logoColor=white)
 ![License](https://img.shields.io/badge/License-MIT-3B82F6?style=flat-square)
 
@@ -25,6 +25,7 @@
 | 🔍 [**ian-search**](#-ian-search批量信息检索与补全) | 批量网页检索、供应商/展会信息清洗与单表补全 |
 | 🕷 [**site-scraping**](#-site-scraping带反爬站点的批量抓取) | 逆向网站内部 API，绕验证码，并发抓取并验真 |
 | 🔗 [**cf-share**](#-cf-share临时公网分享链接) | 本地文件十秒变临时公网下载链接 |
+| 🔁 [**reverse-ssh-tunnel**](#-reverse-ssh-tunnel反向隧道把内网-ssh-挂到公网机) | 无公网机器也能被公网机稳定 SSH 进去 |
 
 ---
 
@@ -263,6 +264,56 @@ RockAuto 返回的每条记录都有 `car_code`。实测 5,713 条匹配记录�
 > ⚠️ 需要 `cloudflared`（脚本默认找 `/usr/local/bin/cloudflared`，可用 `CLOUDFLARED_BIN` 覆盖）、`python3` 与 `curl`。
 
 → [SKILL.md](./cf-share/SKILL.md) · [脚本](./cf-share/scripts/cf-share.sh)
+
+</td></tr>
+<tr><td>
+
+### 🔁 reverse-ssh-tunnel（反向隧道：把内网 SSH 挂到公网机）
+
+> *"没有公网 IP 的容器、沙箱、内网机，也能被公网机在 localhost:10022 直接 ssh 进去。"*
+
+由"没有入口"的那一端主动出站，在公网机上开一个只绑 `127.0.0.1` 的监听口，再把该口流量送回本机 sshd。
+两把密钥、两个方向，权限完全隔离：**公网机可以控制目标机，目标机碰不到公网机。**
+
+**链路**
+
+```
+目标机 A（NAT 后） ──① 主动出站 ssh ──> 公网机 B
+                                        B 监听 127.0.0.1:10022
+B ──② ssh -p 10022 -i target_login 127.0.0.1 ──> A 的 sshd:22
+```
+
+**权限隔离怎么保证**
+
+| 限制 | 作用 |
+|---|---|
+| `command="/bin/false"` | A 在 B 上开不了 shell |
+| `permitlisten="127.0.0.1:10022"` | 只能开这一个监听口 |
+| `permitopen="127.0.0.1:1"` | 堵死 `-L` 转发 |
+| `no-pty` / `no-agent-forwarding` / `no-X11-forwarding` / `no-user-rc` | 关掉其余一切 |
+| `GatewayPorts no` | 监听不暴露到公网网卡 |
+
+**最容易踩的坑**
+
+- 公钥手抄错一个字符 → `Permission denied`，两边都"看起来对"。**必须 `ssh-keygen -lf` 比指纹。**
+- 隧道公钥加 `from=` → 出站方是 NAT 出口，地址会变，必被拒。
+- **`pkill -f "ssh ... <IP>"` 会杀掉自己当前会话**，隧道和唯一入口同时消失。
+- 前台 `ssh -N -R` 关窗即断，必须 `setsid nohup ... & disown`，日志里要能看到 `pid`。
+- 两台目标机用同一端口 → 第二台 `remote port forwarding failed`，按 10022/10023 顺延。
+
+**持久化选型**
+
+| 目标机环境 | 做法 |
+|---|---|
+| 有 systemd | `Restart=always` 的 unit |
+| 有 supervisord（无 systemctl） | 写 include 目录里的 `[program:]`，XML-RPC 热加载 |
+| 容器，什么都没有 | `flock` 单实例 + `while` 重连脚本，`setsid nohup` 拉起 |
+
+容器会被重建时，**重建脚本要存在公网机上**——放目标机里会一起被抹掉。
+
+> ⚠️ 需要两端都有 `openssh`。目标机必须能出站到公网机的 SSH 端口，否则方案不成立。
+
+→ [SKILL.md](./reverse-ssh-tunnel/SKILL.md) · [恢复手册模板](./reverse-ssh-tunnel/references/recovery-playbook.md) · [排障](./reverse-ssh-tunnel/references/troubleshooting.md)
 
 </td></tr>
 </table>
