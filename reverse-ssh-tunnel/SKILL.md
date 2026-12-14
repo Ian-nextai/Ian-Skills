@@ -72,7 +72,8 @@ description: 用 SSH 反向隧道让一台有公网 IP 的 Linux 主动"反向"�
 4. **A 侧起隧道**：`ssh -N -T -o ExitOnForwardFailure=yes -R 127.0.0.1:10022:127.0.0.1:22 ...`
 5. **B 侧验证**：`ssh -p 10022 -i target_login 127.0.0.1 'hostname; id'`，并确认打印的是**对端**的 hostname。
 6. **做持久化**（见下）：这一步不做，机器一重启就得人工再拉一次。
-7. **写重建脚本并存在 B 上**：A 是容器时，重建会连脚本一起抹掉（见"易变环境"一节）。
+7. **做保活**：容器类目标机没有保活会被平台回收，见「保活」一节。
+8. **写重建脚本并存在 B 上**：A 是容器时，重建会连脚本一起抹掉（见"易变环境"一节）。
 
 细节命令见 `references/setup.md`；受限公钥的完整选项清单见 `references/hardening.md`；
 分段排错（四段判据 + 决策树）见 `references/troubleshooting.md`。
@@ -101,6 +102,48 @@ tail -2 /root/tunnel-112_124_37_78.log   # 必须看到 "supervisor started pid=
 | 什么都没有 | `flock -n` 单实例 + `while :; do ssh ...; sleep 5; done` 的循环脚本（见 `scripts/tunnel.sh`），`setsid nohup` 拉起 |
 
 **热加载 supervisord 会连带重启某些 program group，可能把 sshd 一起带走**（实测导致隧道瞬断、报 `connect_to 127.0.0.1 port 22: failed`）。加载后等 10 秒再验证。
+
+## 保活：容器会被平台回收，和隧道重连是两件事
+
+云沙箱有**三种**独立的死亡方式，必须分别对付，**互不替代**：
+
+| 死亡方式 | 症状 | 对付手段 |
+|---|---|---|
+| ① 平台回收闲置沙箱 | 整个容器消失，所有进程一起没 | **心跳保活脚本** |
+| ② 容器被重建 | 新 hostname，`/root` 清空 | 重建脚本存 **B** 上 |
+| ③ 隧道进程自己退出 | 容器还在，B 上端口消失 | flock 循环重连 |
+
+**只做 ③ 的话沙箱照样被回收；只做 ① 的话隧道断了不会自己回来。**
+
+心跳脚本要**同时**制造 CPU / 网络 / IO 三种活动（不同平台的闲置判定维度不同），间隔宁短勿长（25–60 秒）：
+
+```bash
+setsid nohup /root/keepalive.sh >/dev/null 2>&1 </dev/null &
+disown
+```
+
+`curl` **必须带 `--max-time`**，否则网络卡住时整个循环停摆——进程还在、心跳不动，是最隐蔽的失效。
+
+**验证不能只看进程在不在**，要看心跳时间戳是否在更新：
+
+```bash
+stat -c '%y' /root/.keepalive-heartbeat
+sleep 35
+stat -c '%y' /root/.keepalive-heartbeat    # 必须变了
+```
+
+多台 A 时，**在 B 上一并巡检**，且要能区分故障类型：
+
+```bash
+./scripts/check-tunnels.sh
+# [WB1] OK     host=a1c0ffee1234 uptime=2.9d
+# [WB2] REBUILT  hostname 变了：b2deadbeef5678 -> c3f00dba9876
+```
+
+端口无监听 = 隧道断或容器没了；端口在但登录失败 = A 侧 sshd 问题；
+登录成功但 hostname 变了 = **容器重建**，不是隧道问题。
+
+完整说明见 `references/keepalive.md`，脚本见 `scripts/keepalive.sh`、`scripts/check-tunnels.sh`。
 
 ### 持久化选型：多台目标机时的命名与隔离
 

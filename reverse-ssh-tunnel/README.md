@@ -6,11 +6,14 @@
 - `references/topology.md` — 先判定谁是公网机、谁是目标（最容易搞反）
 - `references/setup.md` — 分步命令 + 排错对照表
 - `references/recovery-playbook.md` — 给用户的恢复手册模板（断线 / 登录拒 / 容器重建三条路径）
+- `references/keepalive.md` — 保活：防平台回收、心跳验证、自启幂等、B 侧巡检
 - `references/hardening.md` — 公网机加固（关密码登录、nftables 封禁爆破、隧道密钥最小权限）
 - `references/troubleshooting.md` — 分段排错（四段判据与决策树）+ 维护期自伤事故（`pkill` 自杀、`flock` 假成功、粘贴污染）
 - `scripts/tunnel.sh` — A 侧无 systemd 时的 flock 守护循环
 - `scripts/a-side-tunnel-multi.sh` — A 侧多目标机版守护（变量集中在顶部，锁/日志按 B 地址+端口分离）
 - `scripts/b-side-onboard.sh` — B 侧给新目标机开户（生成登录密钥、检查前置、打印 A 侧待办）
+- `scripts/keepalive.sh` — A 侧心跳保活（CPU/网络/IO 三维活动，防沙箱被回收）
+- `scripts/check-tunnels.sh` — B 侧巡检（区分隧道断 / 认证失败 / 容器重建）
 - `scripts/reverse-tunnel.conf` — A 侧有 supervisord 时的 program 配置
 - `scripts/supervisor-reload.py` — 无 supervisorctl 时用 XML-RPC 热加载
 - `scripts/target-tunnel.service` — A 侧有 systemd 时的 unit
@@ -27,3 +30,4 @@
 3. **动 `authorized_keys` 之前先挂自动回滚**（150 秒未确认就还原）。唯一入口写错等于把自己锁在门外。
 4. **清理进程前先 `pgrep -af`，永远不要在 `-f` 里用 IP/端口匹配**。一次 `pkill -f` 就可能把隧道和唯一的登录入口同时抹掉。
 5. **前台 `ssh -N -R` 不算部署完成**：必须 `setsid nohup ... & disown`，并且**启动日志里要能看到 pid**——没有这行日志就是从未启动。
+6. **「脚本存在」不等于「脚本在跑」**：容器会被平台回收，必须有独立的保活心跳；验证时要看心跳**时间戳在变**，不是只看进程。
