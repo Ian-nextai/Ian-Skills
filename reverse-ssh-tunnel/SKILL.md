@@ -143,7 +143,46 @@ stat -c '%y' /root/.keepalive-heartbeat    # 必须变了
 端口无监听 = 隧道断或容器没了；端口在但登录失败 = A 侧 sshd 问题；
 登录成功但 hostname 变了 = **容器重建**，不是隧道问题。
 
-完整说明见 `references/keepalive.md`，脚本见 `scripts/keepalive.sh`、`scripts/check-tunnels.sh`。
+### 定时巡检：心跳证明不了隧道通
+
+**心跳和巡检是两件事，缺一不可：**
+
+| | 心跳（A 侧） | 巡检（B 侧） |
+|---|---|---|
+| 证明什么 | 容器活着、没被回收 | **隧道真的能通** |
+| 能发现隧道断吗 | ❌ 不能 | ✅ 能 |
+| 能发现容器没了吗 | 不能（自己也没了） | ✅ 能 |
+
+实测教训：WB1 隧道在 09:33 断了，心跳一直正常跳（容器活着），
+**到 20:00 用户来问才发现，空了近 10 小时**。
+
+在 B 上装 cron，每 5 分钟跑一次：
+
+```cron
+*/5 * * * * /root/tunnel/tunnel-watchdog.sh >>/root/tunnel/watchdog-cron.log 2>&1
+```
+
+脚本输出三档状态，退出码可直接用于告警：
+
+| 状态 | 判据 | 退出码 |
+|---|---|---|
+| `OK` | 端口在 + 能登录 + hostname 未变 | 0 |
+| `DEGRADED` | 能登录但 hostname 变了（容器重建，需尽快跑重建） | 1 |
+| `DOWN` | 端口无监听 或 登录失败 | 2 |
+
+告警用 `ALERT_CMD` 钩子，防抖用 `ALERT_AFTER`（默认连续 2 次才告警）：
+
+```bash
+ALERT_CMD='logger -t tunnel' ALERT_AFTER=2 /root/tunnel/tunnel-watchdog.sh
+```
+
+**验证 cron 真的在跑**：等过一个整 5 分钟点，看 `watchdog-cron.log` 有没有新行——
+只看 `crontab -l` 的内容不算数。
+
+**注意**：巡检**不能自动修复隧道**。A 在 NAT 后，B 无法主动连它；
+真正的自愈要靠 A 侧进程托管（supervisord/systemd），见下。
+
+完整说明见 `references/keepalive.md` §7，脚本见 `scripts/tunnel-watchdog.sh`。
 
 ### 持久化选型：多台目标机时的命名与隔离
 

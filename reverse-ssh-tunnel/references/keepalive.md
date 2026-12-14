@@ -225,3 +225,134 @@ sshd -T | grep -E 'clientaliveinterval|clientalivecountmax'
 - 结果：WB1 活了 2 天 23 小时，WB2 在 12-14 因平台重启被重建（uptime 从 2 天变成 1 天）
 - 教训：**"脚本存在"不等于"脚本在跑"**，必须有进程检查 + 心跳时间戳检查两道验证
 - 另一个教训：多个保活脚本并存时，容易误以为"有一个在跑就够了"，实际跑的是间隔最长、效果最弱的那个
+
+---
+
+## §7 定时巡检：别等用户来问"是不是又断了"
+
+§1 的心跳解决的是"容器被回收"，但**隧道断了（容器还活着）心跳救不了**——
+心跳只证明容器活着，不证明隧道通。
+
+2026-12 实测：WB1 的隧道在 09:33 断了，到 20:00 用户来问才发现，**空了近 10 小时**。
+这中间心跳一直在正常跳（容器活着），但隧道早就没了。
+
+### 巡检和心跳的分工
+
+| | 心跳（A 侧） | 巡检（B 侧） |
+|---|---|---|
+| 位置 | A 容器内 | B 公网机 |
+| 证明什么 | 容器活着、没被回收 | **隧道真的能通** |
+| 能发现隧道断吗 | ❌ 不能 | ✅ 能 |
+| 能发现容器没了吗 | 不能（自己也没了） | ✅ 能 |
+
+**两个都要有，缺一不可。**
+
+### 巡检脚本的行为
+
+`scripts/tunnel-watchdog.sh` 每次运行：
+
+1. 检查 B 上端口有没有监听
+2. 尝试真实 SSH 登录（不是只测端口）
+3. 比对 hostname（识别容器重建）
+4. 失败计数 + 防抖告警
+5. 日志轮转
+
+三档状态：
+
+| 状态 | 判据 | 退出码 |
+|---|---|---|
+| `OK` | 端口在 + 能登录 + hostname 未变 | 0 |
+| `DEGRADED` | 能登录但 hostname 变了（容器重建） | 1 |
+| `DOWN` | 端口无监听 或 登录失败 | 2 |
+
+### 安装 cron
+
+```bash
+# 每 5 分钟一次
+crontab -e
+```
+
+```cron
+*/5 * * * * /root/tunnel/tunnel-watchdog.sh >>/root/tunnel/watchdog-cron.log 2>&1
+```
+
+或一行命令：
+
+```bash
+( crontab -l 2>/dev/null; echo '*/5 * * * * /root/tunnel/tunnel-watchdog.sh >>/root/tunnel/watchdog-cron.log 2>&1' ) | crontab -
+```
+
+**验证 cron 真的在跑**（不要只看 crontab 内容）：
+
+```bash
+# 等过一个整 5 分钟点，然后看输出
+cat /root/tunnel/watchdog-cron.log
+# 期望：[时间] WB1  OK       host=xxx
+```
+
+### 告警怎么接
+
+`ALERT_CMD` 是个钩子，脚本会把消息作为第一个参数传进去：
+
+```bash
+# 写系统日志
+ALERT_CMD='logger -t tunnel' ./tunnel-watchdog.sh
+
+# 企业微信 / 钉钉 / Slack webhook
+ALERT_CMD='curl -s -X POST -H "Content-Type: application/json" \
+  -d "{\"text\":\"$1\"}" https://your-webhook-url' ./tunnel-watchdog.sh
+
+# 邮件
+ALERT_CMD='mail -s "tunnel alert" you@example.com' ./tunnel-watchdog.sh
+```
+
+> webhook 那条里的 `$1` 需要脚本自己展开，注意引号层级。
+> 更稳妥的做法是写一个小包装脚本，在里面读 `$1` 再发请求。
+
+### 防抖：连续失败才告警
+
+网络抖动会导致偶发失败，每次都告警会让人麻木。脚本用 `ALERT_AFTER`（默认 2）控制：
+
+```
+第 1 次 DOWN  -> 只记录，不告警
+第 2 次 DOWN  -> 告警
+恢复 OK       -> 计数清零
+```
+
+状态存在 `$STATE_DIR/<name>.fails`，可以手工查看当前连败次数。
+
+### 能自动恢复吗
+
+**大部分情况下不能**，这是协议决定的：
+
+```
+B ──X──> A        A 在 NAT 后，B 无法主动连
+A ──→ B           A 主动出站，才能建隧道
+```
+
+隧道断了，说明 **A 那边的出站能力或守护进程出了问题**，B 这边无能为力。
+`AUTO_RECOVER=1` 目前只会在日志里提示"需要人工在 A 上跑 bootstrap"。
+
+**真正的自动恢复**需要满足以下之一：
+
+1. A 侧还有另一条可达路径（例如同时连着两台中继机，可以从另一台进去）
+2. A 有 systemd/supervisord 且守护被它们托管（进程级自愈，不用外部介入）
+3. 平台提供 API 可以在容器内执行命令
+
+第 2 条是最实用的：把 `tunnel.sh` 注册进 supervisord，进程死了它自己拉起来。
+
+### 巡检日志示例
+
+```
+[2026-12-14 22:45:02] WB1  OK       host=a1c0ffee1234
+[2026-12-14 22:45:02] WB2  OK       host=b2deadbeef5678
+
+[2026-12-15 03:10:01] WB1  DOWN     端口 10022 无监听
+[2026-12-15 03:15:01] WB1  DOWN     端口 10022 无监听
+[2026-12-15 03:15:01] ALERT: WB1 已连续 2 次 DOWN：端口 10022 无监听
+
+[2026-12-15 09:02:01] WB1  DEGRADED hostname 变了: a1c0ffee1234 -> c3f00dba9876（容器重建）
+```
+
+`DEGRADED` 是重要信号：**隧道现在能用，但容器换过了**，意味着 `/root` 可能已清空，
+下次重启就恢复不了，应该尽快跑一遍重建。
