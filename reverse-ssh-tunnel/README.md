@@ -19,7 +19,7 @@
 - `scripts/supervisor-reload.py` — 无 supervisorctl 时用 XML-RPC 热加载
 - `scripts/target-tunnel.service` — A 侧有 systemd 时的 unit
 - `scripts/a-side-rebuild.sh` — A 侧容器重建后的一键恢复（装在 sshd、密钥、supervisord、隧道；**要存在 B 上**）
-- `examples/case-cloudstudio-container.md` — 实战案例与七个坑
+- `examples/case-cloudstudio-container.md` — 实战案例（含第二轮：从"能跑"到"能自己活过来"）
 
 适用与不适用：适合"目标机只能出站、公网机可被出站访问"的场景。
 目标机完全无出站能力时，反向隧道不成立，需换中间跳板。
@@ -33,3 +33,4 @@
 5. **前台 `ssh -N -R` 不算部署完成**：必须 `setsid nohup ... & disown`，并且**启动日志里要能看到 pid**——没有这行日志就是从未启动。
 6. **「脚本存在」不等于「脚本在跑」**：容器会被平台回收，必须有独立的保活心跳；验证时要看心跳**时间戳在变**，不是只看进程。
 7. **重建脚本必须自动 detach**：通过 SSH 会话执行、又要重启隧道的脚本，会掐断自己的控制通道；先 `setsid` 转后台副本再干活。
+8. **判断进程别用 `pgrep -f`**：它会匹配到执行它的那条命令行，永远返回真。用 pidfile + `kill -0`，或用 `ps`+`awk` 并排除自身。

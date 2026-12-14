@@ -61,3 +61,93 @@ ssh -p 10022 -i ~/.ssh/target_login -o BatchMode=yes \
 
 能跑通的最小闭环 = 两把受限密钥 + `-R 127.0.0.1:10022:127.0.0.1:22` + 一行"能执行命令"的验证。
 持久化和 known_hosts 治理决定了它能不能活过第一次重启/重建。
+
+---
+
+## 第二轮（2026-12）：从"能跑"到"能自己活过来"
+
+第一轮做通了隧道，但运行几天后暴露出**运维期**的问题——这些在初次搭建时完全看不出来。
+
+### 现象
+
+| 时间 | 事件 |
+|---|---|
+| 12-12 | 两台都建好，手动 `setsid nohup` 拉起守护，验证通过 |
+| 12-14 | WB2 的 uptime 归零（被平台重建），WB1 撑到 2 天 23 小时 |
+
+### 根因（逐个查出来的）
+
+**① 保活是假装的。**
+WB1 上同时存在两个保活脚本：
+
+```
+keepalive.sh          25 秒一轮   <- 从未运行
+keepalive-session.sh  3600 秒一轮 <- 在跑的只有这个
+```
+
+真正起作用的是间隔 1 小时的那个，等于没有。教训：**"脚本存在"≠"脚本在跑"**，
+必须看心跳文件的时间戳在不在变。
+
+**② 守护进程会变孤儿，占着 B 的端口。**
+容器重启后，`ssh -R` 的父进程（守护）没了，它自己变成 `PPID=1` 的孤儿，
+**继续占着 B 上的 10022/10023**。新起的守护无限报：
+
+```
+Error: remote port forwarding failed for listen port 10023
+```
+
+判据必须是 `PPID=1`，不能靠"名字像就杀"——正常工作的隧道其 PPID 指向守护。
+
+**③ 重建脚本会掐断自己的控制通道。**
+最危险的一个。脚本要重启隧道，而你正**通过那条隧道**登录：
+
+```
+你的 ssh ──> B:10022 ──> A 的 sshd
+                    ^ 由 A 上那个 ssh -R 提供
+```
+
+脚本 kill 掉它 = 你自己掉线，后续步骤（启动守护、写 bootstrap）全不执行。
+表现为"每次执行必断线、日志写一半"。
+
+修法：检测 `$SSH_CONNECTION`，`setsid nohup env AREBUILD_DETACHED=1 bash "$0" <args> &`
+转后台副本（PPID=1），前台立即返回。
+
+**④ `pgrep -f` 判断进程永远为真。**
+
+```bash
+pgrep -f "/root/tunnel-remote.sh"   # 匹配到执行它的那条命令行本身
+```
+
+于是"启动守护"的逻辑认为已经在跑，实际什么都没启动。改成 pidfile + `kill -0`。
+
+**⑤ 进程匹配 pattern 漏了 `/bin/` 前缀。**
+实际命令行是 `bash /root/x.sh`（无 `/bin/`），而 pattern 写的是 `^/bin/bash`，永远匹配不到。
+
+### 最终形态
+
+| 交付物 | 位置 | 作用 |
+|---|---|---|
+| `a-rebuild.sh` | **B** `/root/tunnel/` | 投递源，一条命令重建全部 |
+| `quickcard.md` | **B** `/root/tunnel/` | 按紧急程度组织的速查卡 |
+| `recover.md` | **B** `/root/tunnel/` | 详细手册 |
+| `tunnel-remote.sh` | A `/root/` | 脚本生成 |
+| `keepalive.sh` | A `/root/` | 脚本生成 |
+| `.rebuild-bootstrap.sh` | A `/root/` | 重启自愈（`/root` 未清空时用） |
+
+重建后的验证序列（三项全过才算恢复）：
+
+```bash
+ps -eo pid,ppid,args | grep -E '[b]ash /root/(tunnel-remote|keepalive)'   # PPID=1
+cat /root/.keepalive-heartbeat                                             # 时间戳在变
+ssh -p 10022 -i target_login_1 127.0.0.1 'hostname'                        # 容器名
+```
+
+### 这一轮最大的教训
+
+**初次搭建成功只完成了一半。** 容器类目标机的运维成本主要在：
+
+1. 平台会回收闲置 → 必须心跳
+2. `/root` 会清空 → 交付物必须在 B 上
+3. 清理动作会伤到自己 → 必须 detach
+
+这三条在"能连上"的那一天完全看不到，只有在跑了几天、遇到第一次重启后才会暴露。
