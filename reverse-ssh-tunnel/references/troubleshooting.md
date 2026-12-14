@@ -361,3 +361,95 @@ ssh ... 'md5sum /root/a-rebuild.sh'      # 目标
 
 配套习惯：`bash -n script.sh` 先验证语法，再执行。**语法错误 + 静默传输失败**
 组合起来很难排查。
+
+## 15. bootstrap 静默跳过（文件名不一致）
+
+**症状**：容器重启后跑 `.rebuild-bootstrap.sh`，输出空白或只有一行，
+隧道没起来但**没有任何报错**。
+
+**根因**：生成的 bootstrap 里写死了 `/root/tunnel-remote-$LABEL.sh`，
+而实际脚本名是 `/root/tunnel-remote.sh`（**没有** `-$LABEL` 后缀）。
+
+```bash
+[ -f "$script" ] || continue    # <- 文件不存在就静默 continue，一声不吭
+```
+
+**教训**：这类"路径写错但被 `[ -f ] || continue` 吞掉"的 bug 极难发现，
+因为**没有任何输出**。
+
+**修法**（`scripts/a-rebuild-selfcontained.sh` 已改）：
+
+```bash
+if [ ! -f "$script" ]; then
+    echo "!! $name 脚本不存在: $script" >&2    # 必须报出来
+    continue
+fi
+```
+
+并在生成时直接用变量 `$TUNNEL` / `$KEEPALIVE`，不再手拼路径字符串。
+
+**自检**：生成 bootstrap 后，立刻 grep 一遍确认路径：
+
+```bash
+grep -o 'tunnel-remote[^:]*' /root/.rebuild-bootstrap.sh
+# 期望：tunnel-remote.sh  而不是 tunnel-remote-wb1.sh
+```
+
+## 16. flock 的 fd 被子进程继承 → 锁释放延迟
+
+**症状**：杀掉 keepalive 守护后立刻重启，新实例报
+`another instance holds /var/run/keepalive.lock`，但 `ps` 里**看不到任何**
+keepalive 进程，`fuser` 也查不到持有者。
+
+**根因**：`exec 9>"$LOCK"` 打开的 fd 会被**子进程继承**。
+keepalive 每轮会起 `curl --max-time 8`，父进程被杀时那个 curl 还活着（最多 8 秒），
+它仍持有 fd 9 → 锁没释放 → 新实例 `flock -n` 立刻失败。
+
+```
+父 keepalive (持有 fd9)
+  └─ curl (继承 fd9，还在跑 8 秒)
+        ↑ 父死后，锁要等它退出才释放
+```
+
+**这是 `flock -n` 的通用陷阱**，不只是本场景：任何"守护 + 子进程"结构都会中招。
+
+**修法一：带重试等锁**（`scripts/keepalive.sh` 已改）
+
+```bash
+exec 9>"$LOCK"
+acquired=0
+for i in $(seq 1 15); do
+    if flock -n 9; then acquired=1; break; fi
+    sleep 1
+done
+[ "$acquired" != "1" ] && { log "lock held after 15s, exit"; exit 0; }
+[ "$i" -gt 1 ] && log "lock acquired after ${i}s wait"
+```
+
+15 秒足够覆盖 `curl --max-time 8` 的最坏情况。
+
+**修法二：启动子进程时关闭 fd 9**
+
+```bash
+curl ... 9>&-    # 让子进程不继承锁
+```
+
+两者都做最稳。修法一的优点是**不需要改每一处调用**。
+
+**诊断技巧**：`fuser` 查不到持有者时，用 `lsof` 或直接看子进程：
+
+```bash
+ls -l /proc/*/fd/9 2>/dev/null | grep keepalive
+# 会看到真正持有 fd9 的是那个 curl
+```
+
+**验证修复**：
+
+```bash
+kill <守护pid>
+sleep 2
+setsid nohup /root/keepalive.sh >/dev/null 2>&1 </dev/null &
+sleep 5
+ps -eo pid,args | grep '[b]ash /root/keepalive'
+grep 'lock acquired after' /root/keepalive.log   # 若有等待会记一笔
+```

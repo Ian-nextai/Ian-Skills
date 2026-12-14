@@ -150,7 +150,17 @@ set -u
 LOG=$LOGDIR/tunnel-remote-$LABEL.log
 LOCK=/var/run/ssh-tunnel-$LABEL.lock
 exec 9>"\$LOCK"
-flock -n 9 || { echo "[\$(date '+%F %T')] another instance holds \$LOCK, exit" >>"\$LOG"; exit 0; }
+# flock 的 fd 会被子进程（ssh）继承；父进程死后要等子进程退出才释放锁。
+# 所以带重试地等，最多 15 秒，避免"杀了旧守护但新守护起不来"。
+acquired=0
+for i in \$(seq 1 15); do
+    if flock -n 9; then acquired=1; break; fi
+    sleep 1
+done
+if [ "\$acquired" != "1" ]; then
+    echo "[\$(date '+%F %T')] another instance holds \$LOCK after 15s, exit" >>"\$LOG"
+    exit 0
+fi
 printf '[%(%F %T)T] supervisor started pid=%s port=%s\n' -1 "\$\$" "$REMOTE_PORT" >>"\$LOG"
 while :; do
     printf '[%(%F %T)T] connecting %s :%s\n' -1 "$B_HOST" "$REMOTE_PORT" >>"\$LOG"
@@ -179,7 +189,16 @@ PROBE_URL="${KEEPALIVE_PROBE_URL:-https://www.baidu.com/}"
 LOCK=/var/run/keepalive.lock
 log() { printf '[%(%F %T)T] %s\n' -1 "$*" >> "$LOG"; }
 exec 9>"$LOCK"
-flock -n 9 || { log "another instance holds $LOCK, exit 0 (NOT started)"; exit 0; }
+# 同隧道守护：flock fd 会被 curl 等子进程继承，带重试地等锁
+acquired=0
+for i in $(seq 1 15); do
+    if flock -n 9; then acquired=1; break; fi
+    sleep 1
+done
+if [ "$acquired" != "1" ]; then
+    log "another instance holds $LOCK after 15s, exit 0 (NOT started)"
+    exit 0
+fi
 [ -f "$LOG" ] && [ "$(stat -c %s "$LOG" 2>/dev/null || echo 0)" -gt 1048576 ] \
     && tail -2000 "$LOG" > "$LOG.tmp" && mv "$LOG.tmp" "$LOG"
 log "keepalive started pid=$$ interval=${INTERVAL}s"
@@ -372,19 +391,33 @@ echo -n '  心跳     : '; cat /root/.keepalive-heartbeat 2>/dev/null || echo '�
 echo -n '  隧道进程 : '; ps -eo args | grep -c "^ssh -N -T.*$B_HOST" || true
 
 # ---- 生成重建后的自愈引导（如果容器又重启，跑这个就恢复） ----
+# 注意：隧道脚本的实际路径是 $TUNNEL（/root/tunnel-remote.sh，**没有** -$LABEL 后缀）。
+# 早期版本这里误写成 /root/tunnel-remote-$LABEL.sh，导致 bootstrap 静默跳过隧道
+# （`[ -f "$script" ] || continue` 直接 continue，不报错）。2026-12 实测踩到。
 cat > "$BOOTSTRAP" <<BEOF
 #!/bin/bash
 # 容器重启后的自愈入口：只做"确保在跑"，不重建密钥与配置
 set -u
-for pair in "/root/tunnel-remote-$LABEL.sh:/var/run/tunnel-$LABEL.pid:隧道" \\
-            "/root/keepalive.sh:/var/run/keepalive.pid:保活"; do
+for pair in "$TUNNEL:/var/run/tunnel-$LABEL.pid:隧道" \\
+            "$KEEPALIVE:/var/run/keepalive.pid:保活"; do
     IFS=: read -r script pidfile name <<< "\$pair"
-    [ -f "\$script" ] || continue
+    if [ ! -f "\$script" ]; then
+        echo "!! \$name 脚本不存在: \$script" >&2
+        continue
+    fi
     if [ -f "\$pidfile" ] && kill -0 "\$(cat "\$pidfile" 2>/dev/null)" 2>/dev/null; then
         continue
     fi
     setsid nohup "\$script" >/dev/null 2>&1 </dev/null &
-    echo \$! > "\$pidfile"
+    sleep 2
+    # 记录真实 pid（setsid 可能换 pid，用进程表确认）
+    real=\$(ps -eo pid,args | awk -v s="\$script" 'index(\$0,s)>0 && /(^|\/)bash / && !/awk/ {print \$1; exit}')
+    if [ -n "\$real" ]; then
+        echo "\$real" > "\$pidfile"
+        echo "✓ \$name 已启动 (pid \$real)"
+    else
+        echo "!! \$name 启动失败" >&2
+    fi
 done
 BEOF
 chmod +x "$BOOTSTRAP"

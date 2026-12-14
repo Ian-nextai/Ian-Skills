@@ -299,6 +299,33 @@ found=$(ps -eo pid,args | awk -v s="$script" 'index($0,s)>0 && /(^|\/)bash / && 
 **不要用 `pgrep -f "$script"`**：它会匹配到自己这条命令行，永远返回真，
 于是脚本永远不启动（本次实测踩到，表现为“日志显示已在运行但实际没有进程”）。
 
+#### 两个会静默失败的陷阱
+
+**① bootstrap 路径必须用变量，不要手拼。**
+
+生成时写 `/root/tunnel-remote-$LABEL.sh`，而实际脚本叫 `/root/tunnel-remote.sh`
+（没有后缀）——`[ -f ] || continue` 会静默跳过，**没有任何报错**。
+生成后必须 grep 自检：
+
+```bash
+grep -o 'tunnel-remote[^:]*' /root/.rebuild-bootstrap.sh   # 期望 tunnel-remote.sh
+```
+
+**② `flock` 的 fd 会被子进程继承，锁释放有延迟。**
+
+`exec 9>"$LOCK"` 打开的 fd 会被 `curl`、`ssh` 等子进程继承。父进程被杀后，
+子进程（最多再活 8 秒）仍持有锁，新实例 `flock -n` 立刻失败，表现为
+"杀了旧进程但新进程起不来"，而 `ps` 里看不到任何旧进程。
+
+修法：带重试等锁（15 秒足够覆盖 `curl --max-time 8`）：
+
+```bash
+exec 9>"$LOCK"
+for i in $(seq 1 15); do flock -n 9 && { acquired=1; break; }; sleep 1; done
+```
+
+或启动子进程时 `9>&-` 关闭继承。详见 `references/troubleshooting.md` §16。
+
 #### 重启自愈：`.rebuild-bootstrap.sh`
 
 脚本会在 A 上生成 `/root/.rebuild-bootstrap.sh`，只做「确保在跑」不做重建：
