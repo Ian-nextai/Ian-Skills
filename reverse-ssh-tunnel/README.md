@@ -14,6 +14,7 @@
 - `scripts/b-side-onboard.sh` — B 侧给新目标机开户（生成登录密钥、检查前置、打印 A 侧待办）
 - `scripts/keepalive.sh` — A 侧心跳保活（CPU/网络/IO 三维活动，防沙箱被回收）
 - `scripts/check-tunnels.sh` — B 侧巡检（区分隧道断 / 认证失败 / 容器重建）
+- `scripts/a-rebuild-selfcontained.sh` — A 侧一键重建（sshd + 隧道 + 保活 + 自愈引导，自动 detach 避免自断）
 - `scripts/reverse-tunnel.conf` — A 侧有 supervisord 时的 program 配置
 - `scripts/supervisor-reload.py` — 无 supervisorctl 时用 XML-RPC 热加载
 - `scripts/target-tunnel.service` — A 侧有 systemd 时的 unit
@@ -31,3 +32,4 @@
 4. **清理进程前先 `pgrep -af`，永远不要在 `-f` 里用 IP/端口匹配**。一次 `pkill -f` 就可能把隧道和唯一的登录入口同时抹掉。
 5. **前台 `ssh -N -R` 不算部署完成**：必须 `setsid nohup ... & disown`，并且**启动日志里要能看到 pid**——没有这行日志就是从未启动。
 6. **「脚本存在」不等于「脚本在跑」**：容器会被平台回收，必须有独立的保活心跳；验证时要看心跳**时间戳在变**，不是只看进程。
+7. **重建脚本必须自动 detach**：通过 SSH 会话执行、又要重启隧道的脚本，会掐断自己的控制通道；先 `setsid` 转后台副本再干活。

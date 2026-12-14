@@ -205,6 +205,76 @@ grep -c 'command="/bin/false"' ~/.ssh/authorized_keys   # 应等于隧道密钥�
 
 反方向（A 连 B）的 host key 通常稳定，可以用 `StrictHostKeyChecking=yes` 钉死。
 
+### 自包含重建：一条命令恢复全部
+
+`scripts/a-rebuild-selfcontained.sh` 把「sshd + 隧道 + 保活 + 自愈引导」全部内联，
+重建后只需：
+
+```bash
+scp /root/tunnel/a-rebuild-selfcontained.sh root@<新容器>:/root/
+ssh root@<新容器> 'bash /root/a-rebuild-selfcontained.sh -p 10022 -b <B_IP> -l wb1'
+```
+
+**默认幂等**：已在跑的守护保持不动，只补缺的。需要强制重启加 `-f`。
+
+#### 三个必须知道的设计约束（都是实测踩出来的）
+
+**① SSH 会话里的自举悖论 —— 脚本必须自动 detach。**
+
+你若通过隧道登录 A 再执行脚本，脚本清理隧道时会**掐断自己的控制通道**，
+执行到一半失联，后续步骤（启动守护、写 bootstrap）都不会完成。
+
+解决：脚本检测到 `$SSH_CONNECTION` 非空时，用
+`setsid nohup env AREBUILD_DETACHED=1 bash "$0" <原始参数> &` 转后台副本，
+自己立即返回。副本 PPID=1，与你的会话无关，清理隧道不再影响控制通道。
+
+实测：不 detach 时每次执行必断线；加了之后全程稳定。
+
+**② 进程匹配不能用 `^/bin/bash`。**
+
+实际命令行是 `bash /root/x.sh`（无 `/bin/` 前缀）或 `/bin/bash /root/x.sh`，
+两种都可能出现。pattern 要写成 `[b]ash /root/x\.sh$`（方括号还顺带规避 grep 自身）。
+
+**③ 「孤儿」判据是 `PPID=1`，不是「名字像」。**
+
+容器重启/守护被强杀后，`ssh -R` 会变成 PPID=1 的孤儿并**继续占着 B 的端口**，
+新守护会无限报 `remote port forwarding failed for listen port <PORT>`。
+
+判据：
+
+```bash
+ps -eo pid,ppid,args | awk '/^ *[0-9]+ +1 ssh -N -T/ && /<B_IP>/ {print $1}'
+```
+
+正常工作的隧道其 PPID 指向守护（不是 1），因此不会被误杀。
+**孤儿必须清理**（不管有没有 `-f` 都要清），否则新隧道永远起不来。
+
+#### 幂等启动的判定
+
+`pid` 文件 + 进程表双判据，任一为真都算「已在运行」：
+
+```bash
+if [ -f "$pidfile" ] && kill -0 "$(cat "$pidfile")" 2>/dev/null; then 已在运行; fi
+found=$(ps -eo pid,args | awk -v s="$script" 'index($0,s)>0 && /(^|\/)bash / && !/awk/{print $1}')
+```
+
+**不要用 `pgrep -f "$script"`**：它会匹配到自己这条命令行，永远返回真，
+于是脚本永远不启动（本次实测踩到，表现为“日志显示已在运行但实际没有进程”）。
+
+#### 重启自愈：`.rebuild-bootstrap.sh`
+
+脚本会在 A 上生成 `/root/.rebuild-bootstrap.sh`，只做「确保在跑」不做重建：
+
+```bash
+for pair in "/root/tunnel-remote-<label>.sh:/var/run/tunnel-<label>.pid" \
+            "/root/keepalive.sh:/var/run/keepalive.pid"; do
+    ...
+done
+```
+
+容器再次重启（`/root` 未清空的情况）时执行它即可，比完整重建快得多。
+若 `/root` 被清空，则需要跑完整重建脚本。
+
 ## 交付前自检
 
 ```bash
