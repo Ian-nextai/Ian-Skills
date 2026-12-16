@@ -494,3 +494,55 @@ PID 1  docker-init
 ```
 
 容器重启 → supervisord 重新拉起 → 守护自动恢复 → 隧道自动重连，全程无需人工。
+
+### 迁移后的隐藏坑：孤儿 ssh -R 占着端口
+
+**现象**：迁移到 supervisord 后，`ss -lnt` 看端口在监听、也能登录，
+但隧道日志一直在刷：
+
+```
+Error: remote port forwarding failed for listen port 10022
+[...] disconnected rc=255; retry in 5s
+```
+
+**根因**：迁移脚本停掉手动守护（`tunnel-remote.sh`）时，它派生的
+`ssh -R` 子进程**没有一起死**，变成了 `PPID=1` 的孤儿，继续占着 B 的端口。
+
+```
+37239     1  ssh -N -T ...        ← 孤儿，占着 10022（看起来"通"就是它在顶）
+272935 228171 ssh -N -T ...        ← supervisord 拉的新隧道，永远抢不到
+```
+
+**危险在于它是"假通"**：端口确实有人监听，登录也正常，所以 watchdog 报 `OK`；
+但那是孤儿在顶着。一旦孤儿退出（比如容器重启），就彻底断了，
+而 supervisord 那边其实一直没连上。
+
+**诊断**：
+
+```bash
+# 看有几个 ssh -N -T，PPID 是 1 的就是孤儿
+ps -eo pid,ppid,args | grep "ssh -N -T" | grep -v grep
+
+# 日志里如果反复出现 remote port forwarding failed → 几乎肯定是孤儿占着
+tail -5 /root/tunnel-remote-*.log
+```
+
+**修复**：清掉孤儿，让 supervisord 的隧道接管（它每 5 秒重试，会自己连上）：
+
+```bash
+# 注意：如果当前会话正通过这条隧道，杀掉孤儿会断线，用 detach 方式
+setsid nohup bash -c "sleep 2; kill <孤儿pid>" >/dev/null 2>&1 </dev/null &
+```
+
+**已修复到迁移脚本**：`scripts/migrate-to-supervisor.sh` 的 3b 步会
+自动清理 `PPID=1` 且命令行含本隧道目标 IP 的 `ssh -N -T`。
+
+判据要精确——**不要用 `127.0.0.1:` 这种宽泛匹配**（会误伤香港等其他中继机的隧道），
+要从 `/root/tunnel-remote.sh` 里提取 `root@<B_IP>` 的 IP 再匹配：
+
+```bash
+TARGET_IP=$(grep -oE 'root@[0-9.]+' /root/tunnel-remote.sh | head -1 | sed 's/root@//')
+for pid in $(ps -eo pid,ppid,args | awk '/^ *[0-9]+ +1 ssh -N -T/ {print $1}'); do
+    ps -o args= -p "$pid" | grep -qF "$TARGET_IP" && kill "$pid"
+done
+```

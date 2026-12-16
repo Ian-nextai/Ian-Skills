@@ -80,11 +80,48 @@ for pat in '[b]ash /root/tunnel-remote\.sh$' '[b]ash /root/keepalive\.sh$'; do
 done
 say "旧守护已停"
 
+# 3b) 清理「孤儿 ssh -R」——关键一步！
+#
+# 守护被杀后，它派生的 ssh -R 子进程会变成 PPID=1 的孤儿并**继续占着 B 上的端口**。
+# 此时 supervisord 拉起的新隧道会一直报：
+#     Error: remote port forwarding failed for listen port 10022
+# 结果"看起来通"（端口确实有人监听）但其实是孤儿在顶着，新隧道永远连不上，
+# 孤儿一死就全断。
+#
+# 判据：PPID=1 + 命令行含本隧道目标 IP（从 /root/tunnel-remote.sh 提取）
+# 注意：不要用 '127.0.0.1:' 这种宽泛匹配——会误伤香港等其他中继机的隧道。
+say "清理孤儿 ssh -R ..."
+# 从 tunnel-remote.sh 里取 B_HOST（形如 B_HOST="1.2.3.4" 或 root@1.2.3.4）
+TARGET_IP=$(grep -oE 'root@[0-9.]+' /root/tunnel-remote.sh 2>/dev/null | head -1 | sed 's/root@//')
+if [ -z "$TARGET_IP" ]; then
+    TARGET_IP=$(grep -oE 'B_HOST="[0-9.]+"' /root/tunnel-remote.sh 2>/dev/null | head -1 | grep -oE '[0-9.]+')
+fi
+say "  本隧道目标 IP = ${TARGET_IP:-未知}"
+orphans=""
+if [ -n "$TARGET_IP" ]; then
+    for pid in $(ps -eo pid,ppid,args | awk '/^ *[0-9]+ +1 ssh -N -T/ {print $1}'); do
+        cmd=$(ps -o args= -p "$pid" 2>/dev/null)
+        if printf '%s' "$cmd" | grep -qF "$TARGET_IP"; then
+            orphans="$orphans $pid"
+        fi
+    done
+fi
+if [ -n "$orphans" ]; then
+    say "  发现孤儿:$orphans"
+    echo $orphans | xargs -r kill 2>/dev/null
+    sleep 2
+    for pid in $orphans; do kill -0 "$pid" 2>/dev/null && kill -9 "$pid" 2>/dev/null; done
+    say "  孤儿已清理"
+else
+    say "  无孤儿"
+fi
+sleep 1
+
 # 4) 热加载 supervisord 配置（不重启 supervisord 本身）
 say "热加载 supervisord..."
 python3 "$RELOAD" "$SOCK" tunnel-remote keepalive 2>&1 | tee -a "$LOG"
 
-sleep 5
+sleep 8
 
 # 5) 验证
 say "===== 验证 ====="

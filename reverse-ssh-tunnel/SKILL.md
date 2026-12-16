@@ -142,6 +142,13 @@ ps -eo pid,ppid,args | grep -E '[b]ash /root/(tunnel-remote|keepalive)'
 
 **再验证一次自动拉起**：`kill <tunnel pid>`，10 秒内应出现新 pid（PPID 仍 62）。
 
+> ⚠️ **迁移后要检查孤儿 `ssh -R`**：停掉手动守护时，它的 `ssh -R` 子进程会变成
+> `PPID=1` 的孤儿继续占着端口，新隧道永远报 `remote port forwarding failed`。
+> 此时端口看起来"通"（其实是孤儿在顶），一旦孤儿死了就全断。
+> 诊断：`ps -eo pid,ppid,args | grep "ssh -N -T"` 看有没有 PPID=1 的。
+> 清理：`kill <孤儿pid>`（detach 执行，否则断自己会话）。
+> `scripts/migrate-to-supervisor.sh` 已内置这步。详见 `references/keepalive.md` §8。
+
 > 迁移脚本**必须 detach**（它要停掉你正在用的隧道）。
 > 具体做法与 `scripts/migrate-to-supervisor.sh` 的实现见
 > `references/keepalive.md` §8。
