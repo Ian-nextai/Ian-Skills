@@ -356,3 +356,141 @@ A ──→ B           A 主动出站，才能建隧道
 
 `DEGRADED` 是重要信号：**隧道现在能用，但容器换过了**，意味着 `/root` 可能已清空，
 下次重启就恢复不了，应该尽快跑一遍重建。
+
+---
+
+## §8 真正的自启：交给 supervisord 托管
+
+§7 的巡检只能**发现**问题，不能**修复**。要让容器重启后自动恢复，必须让守护进程
+由容器里的常驻进程管理器托管。云沙箱里通常有这个：
+
+| 平台 | 常驻进程管理器 | 是否可用 |
+|---|---|---|
+| CloudStudio（腾讯） | supervisord（PID 1 的后代） | ✅ |
+| 一般 Docker 容器 | 无（需要自己装） | 看镜像 |
+| systemd 主机 | systemd | ✅ |
+
+### 为什么之前"没失效"是错觉
+
+`a-rebuild-selfcontained.sh` 生成的 `.rebuild-bootstrap.sh` 是**手动执行**的脚本，
+不是开机钩子。所以：
+
+```
+容器重启 → /root 保留 → 进程全没 → 没有任何东西拉起它们
+```
+
+实测记录（WB1）：
+
+```
+容器启动时间 : 2026-12-14 12:11:00
+守护进程启动 : 2026-12-14 20:05:45   ← 晚了 8 小时，是手动 -f 拉起的
+```
+
+WB2（12-16）：
+
+```
+09:10 OK → 09:15 DOWN → 09:35 告警 → 10:00 告警 → 10:01 用户手动跑 bootstrap 才恢复
+```
+
+### 检查容器里有没有 supervisord
+
+```bash
+ps -p 1 -o pid,args            # 看 PID1
+ps -eo pid,ppid,args | grep '[s]upervisord'
+```
+
+CloudStudio 的形态：
+
+```
+PID 1  /sbin/docker-init -- ... exec /.../supervisord -c /.../supervisord.conf
+PID 62 /.../supervisord -c /.../supervisord.conf
+```
+
+### 配置步骤
+
+**1) 找到 include 目录和 socket**（路径常带 `%(ENV_XXX)s`，要展开）
+
+```bash
+SCONF=$(ps -eo args | sed -n 's#.*supervisord -c \([^ ]*\).*#\1#p' | head -1)
+echo "conf: $SCONF"
+grep -n 'files' "$SCONF"
+# 若看到 %(ENV_IDE_EDITOR_SERVER_DIR)s_run/supervisord-conf/*.conf
+tr '\0' '\n' < /proc/1/environ | grep IDE_EDITOR_SERVER_DIR
+# 实测：IDE_EDITOR_SERVER_DIR=/.PlnPyKFp4CRfFtgC1
+# 于是 include 目录 = /.PlnPyKFp4CRfFtgC1_run/supervisord-conf
+```
+
+**2) 放配置文件**（模板 `scripts/reverse-tunnel-supervisor.conf`）
+
+```ini
+[program:tunnel-remote]
+command=/bin/bash /root/tunnel-remote.sh
+autostart=true
+autorestart=true
+startsecs=3
+startretries=1000
+stopasgroup=true
+killasgroup=true
+stdout_logfile=/root/tunnel-supervisor.log
+redirect_stderr=true
+
+[program:keepalive]
+command=/bin/bash /root/keepalive.sh
+autostart=true
+autorestart=true
+startsecs=3
+startretries=1000
+stdout_logfile=/root/keepalive-supervisor.log
+redirect_stderr=true
+```
+
+**3) 迁移（必须 detach）**
+
+```bash
+setsid nohup bash /root/migrate-to-supervisor.sh >/root/migrate.log 2>&1 </dev/null &
+```
+
+脚本做的事：停掉手动起的守护（它们持有 flock）→ 用 XML-RPC 热加载 →
+验证进程 PPID 是否指向 supervisord。
+
+**为什么要 detach**：停掉手动守护会掐断你当前通过那条隧道建立的 SSH 会话。
+detach 后脚本 PPID=1，不受影响。
+
+### 验证标准
+
+```bash
+ps -eo pid,ppid,args | grep -E '[b]ash /root/(tunnel-remote|keepalive)'
+#  228171      62 /bin/bash /root/tunnel-remote.sh   ← 62 是 supervisord 的 pid
+#  228172      62 /bin/bash /root/keepalive.sh
+```
+
+**PPID 必须是 supervisord 的 pid，不是 1。** 如果是 1，说明还是手动起的，没托管。
+
+再做一次**自动拉起测试**：
+
+```bash
+kill 228171            # 杀掉隧道守护
+sleep 10
+ps -eo pid,ppid,args | grep '[b]ash /root/tunnel-remote.sh'
+# 期望：出现新 pid，PPID 仍是 62
+```
+
+### 边界情况
+
+- **supervisord 自己也会被容器重启带走**，但它由平台的启动脚本重新拉起（它本来就是
+  PID1 的后代），所以 `autostart=true` 的 program 会跟着起来。
+- **include 目录在重建后是否保留**：实测 `/root` 保住了，include 目录
+  （`/.PlnPyKFp4CRfFtgC1_run/supervisord-conf/`）也保住了。若平台彻底重装镜像，
+  可能都会丢——那种情况仍需要 `a-rebuild.sh` 完整重建，重建完记得再跑一次迁移。
+- **迁移脚本重复执行是安全的**（幂等）。
+
+### 迁移后的最终形态
+
+```
+PID 1  docker-init
+ └─ PID 62  supervisord
+      ├─ tunnel-remote (PID A)   ← autostart + autorestart
+      └─ keepalive     (PID B)   ← autostart + autorestart
+```
+
+容器重启 → supervisord 重新拉起 → 守护自动恢复 → 隧道自动重连，全程无需人工。

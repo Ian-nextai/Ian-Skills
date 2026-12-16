@@ -15,6 +15,8 @@
 - `scripts/keepalive.sh` — A 侧心跳保活（CPU/网络/IO 三维活动，防沙箱被回收）
 - `scripts/check-tunnels.sh` — B 侧巡检（区分隧道断 / 认证失败 / 容器重建）
 - `scripts/tunnel-watchdog.sh` — B 侧定时巡检（cron 用，三档状态 + 防抖告警 + 状态记录）
+- `scripts/reverse-tunnel-supervisor.conf` — supervisord program 配置（隧道 + 保活，容器重启自启）
+- `scripts/migrate-to-supervisor.sh` — 把手动守护迁移到 supervisord 托管（detach 安全）
 - `scripts/a-rebuild-selfcontained.sh` — A 侧一键重建（sshd + 隧道 + 保活 + 自愈引导，自动 detach 避免自断）
 - `scripts/reverse-tunnel.conf` — A 侧有 supervisord 时的 program 配置
 - `scripts/supervisor-reload.py` — 无 supervisorctl 时用 XML-RPC 热加载
@@ -37,3 +39,4 @@
 8. **判断进程别用 `pgrep -f`**：它会匹配到执行它的那条命令行，永远返回真。用 pidfile + `kill -0`，或用 `ps`+`awk` 并排除自身。
 9. **`flock` 的锁会被子进程继承**：父进程死后，仍在跑的 `curl`/`ssh` 会继续持有 fd，导致新实例起不来。带重试等锁（15 秒）或给子进程 `9>&-`。
 10. **心跳证明不了隧道通**：心跳只能证明容器活着。必须在 B 上装定时巡检，真实登录一次才算数——实测有过隧道断了 10 小时无人知的情况。
+11. **手动 `setsid` 的守护不算自启**：容器重启后进程全没但 `/root` 保留，需要有人再跑 bootstrap。交给 supervisord 托管（PPID 变成 supervisord 的 pid）才是真自启——实测 WB1 因此断过 8 小时。

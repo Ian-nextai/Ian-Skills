@@ -115,6 +115,37 @@ tail -2 /root/tunnel-112_124_37_78.log   # 必须看到 "supervisor started pid=
 
 **只做 ③ 的话沙箱照样被回收；只做 ① 的话隧道断了不会自己回来。**
 
+### 第四种死亡：容器重启但 `/root` 保留 → 需要真正的自启
+
+这是最容易漏掉的一种：容器重启后 `/root` 还在（脚本、密钥都在），
+但**所有进程都没了**。如果守护只是手动 `setsid` 拉起的，不会自己回来。
+
+**实测**：WB1 容器 12-14 12:11 重启，守护直到 20:05 才被手动拉起——中间断了 8 小时。
+WB2 在 12-16 09:10 重启，watchdog 连续 10 次报 DOWN，直到用户手动跑 bootstrap 才恢复。
+
+**唯一可靠的解法：交给容器里的 supervisord 托管。**
+
+```bash
+# 1) 把 conf 放到 include 目录（路径带 %(ENV_XXX)s，要展开）
+#    见 scripts/reverse-tunnel-supervisor.conf
+# 2) 迁移（会停掉手动守护 → 热加载 → 验证）
+setsid nohup bash /root/migrate-to-supervisor.sh >/root/migrate.log 2>&1 </dev/null &
+```
+
+验证标准：守护进程的 **PPID 等于 supervisord 的 pid**，不是 1：
+
+```bash
+ps -eo pid,ppid,args | grep -E '[b]ash /root/(tunnel-remote|keepalive)'
+#  228171      62 /bin/bash /root/tunnel-remote.sh   ← 62 = supervisord
+#  228172      62 /bin/bash /root/keepalive.sh
+```
+
+**再验证一次自动拉起**：`kill <tunnel pid>`，10 秒内应出现新 pid（PPID 仍 62）。
+
+> 迁移脚本**必须 detach**（它要停掉你正在用的隧道）。
+> 具体做法与 `scripts/migrate-to-supervisor.sh` 的实现见
+> `references/keepalive.md` §8。
+
 心跳脚本要**同时**制造 CPU / 网络 / IO 三种活动（不同平台的闲置判定维度不同），间隔宁短勿长（25–60 秒）：
 
 ```bash

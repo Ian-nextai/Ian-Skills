@@ -1,0 +1,117 @@
+#!/bin/bash
+# ============================================================================
+# 把手动起的隧道守护 + 保活 交给 supervisord 托管（一次性迁移）
+#
+# 为什么需要这一步：
+#   手动 setsid 拉起的守护不会在容器重启后自动恢复。容器重启时进程全没，
+#   但 /root 保留，需要有人再跑一次 bootstrap。交给 supervisord 后，
+#   容器重启 → supervisord 起来 → autostart 拉起守护 → 全自动。
+#
+# 用法（在 A 容器里）：
+#   setsid nohup bash /root/migrate-to-supervisor.sh >/root/migrate.log 2>&1 </dev/null &
+#
+# 为什么要 detach：脚本会停掉手动起的隧道守护，而你可能正通过那条隧道登录。
+#
+# 幂等：可以重复执行；已在 supervisord 下的不会重复添加。
+# ============================================================================
+set -u
+
+LOG=/root/migrate.log
+
+say() { printf '[%(%F %T)T] %s\n' -1 "$*" | tee -a "$LOG"; }
+
+say "===== 开始迁移 ====="
+
+# 1) 自动发现 include 目录 / socket / supervisord 配置（带 %(ENV_XXX)s 展开式）
+SCONF=$(ps -eo args | sed -n 's#.*supervisord -c \([^ ]*\).*#\1#p' | head -1)
+if [ -z "${SCONF:-}" ] || [ ! -f "$SCONF" ]; then
+    say "!! 找不到 supervisord 配置（进程里没有 supervisord -c ...）"
+    exit 1
+fi
+say "supervisord.conf = $SCONF"
+
+INCDIR=$(sed -n 's/^files *= *//p' "$SCONF" | tr ' ' '\n' | grep -v '^$' \
+         | sed 's#/[^/]*$##' | tail -1)
+[ -d "${INCDIR:-}" ] || INCDIR=/usr/local/share/supervisor
+# include 路径里可能带 %(ENV_XXX)s：从 PID1 环境取值展开
+if printf '%s' "$INCDIR" | grep -q '%('; then
+    V=$(printf '%s' "$INCDIR" | sed -n 's/.*%(\\(ENV_[A-Za-z0-9_]*\\))s.*/\\1/p')
+    if [ -n "$V" ]; then
+        VAL=$(tr '\0' '\n' < /proc/1/environ | grep "^$V=" | cut -d= -f2)
+        INCDIR=$(printf '%s' "$INCDIR" | sed "s#%($V)s#$VAL#g")
+    fi
+fi
+say "include 目录 = $INCDIR"
+
+SOCK=$(grep -m1 '^serverurl=unix://' "$SCONF" | sed 's#^serverurl=unix://##; s# *;.*##')
+case "$SOCK" in
+    *'%('*) SOCK=$(find / -maxdepth 5 -name '*supervisor*.sock' 2>/dev/null \
+                   | grep -v '/\.oldroot/' | head -1) ;;
+esac
+SOCK="${SOCK:-/var/run/supervisor.sock}"
+say "socket = $SOCK"
+
+CONF="$INCDIR/reverse-tunnel-supervisor.conf"
+RELOAD=/root/supervisor-reload.py
+
+# 2) 确认文件都在
+if [ ! -f "$CONF" ]; then
+    say "!! 缺少 $CONF（先把 scripts/reverse-tunnel-supervisor.conf 放进去）"
+    exit 1
+fi
+if [ ! -f "$RELOAD" ]; then
+    say "!! 缺少 $RELOAD（先放 scripts/supervisor-reload.py）"
+    exit 1
+fi
+
+# 3) 停掉手动起的守护（它们持有 flock，不先停 supervisord 拉不起来）
+say "停止手动守护..."
+for pat in '[b]ash /root/tunnel-remote\.sh$' '[b]ash /root/keepalive\.sh$'; do
+    pids=$(ps -eo pid,args | awk -v p="$pat" '$0 ~ p {print $1}')
+    for pid in $pids; do
+        say "  kill $pid"
+        kill "$pid" 2>/dev/null
+    done
+done
+sleep 3
+for pat in '[b]ash /root/tunnel-remote\.sh$' '[b]ash /root/keepalive\.sh$'; do
+    pids=$(ps -eo pid,args | awk -v p="$pat" '$0 ~ p {print $1}')
+    for pid in $pids; do kill -9 "$pid" 2>/dev/null; done
+done
+say "旧守护已停"
+
+# 4) 热加载 supervisord 配置（不重启 supervisord 本身）
+say "热加载 supervisord..."
+python3 "$RELOAD" "$SOCK" tunnel-remote keepalive 2>&1 | tee -a "$LOG"
+
+sleep 5
+
+# 5) 验证
+say "===== 验证 ====="
+python3 - "$SOCK" <<'PY' 2>&1 | tee -a "$LOG"
+import socket, sys, xmlrpc.client
+def rpc(sock, method, *params):
+    body = xmlrpc.client.dumps(params, method)
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); s.connect(sock)
+    s.sendall(("POST /RPC2 HTTP/1.0\r\nHost: localhost\r\nContent-Type: text/xml\r\n"
+               "Content-Length: %d\r\n\r\n%s" % (len(body), body)).encode())
+    buf = b""
+    while True:
+        d = s.recv(65536)
+        if not d: break
+        buf += d
+    s.close()
+    return xmlrpc.client.loads(buf.partition(b"\r\n\r\n")[2])[0][0]
+sock = sys.argv[1]
+for p in ("tunnel-remote", "keepalive"):
+    try:
+        i = rpc(sock, "supervisor.getProcessInfo", p)
+        print("  %-14s state=%s pid=%s" % (p, i.get("statename"), i.get("pid")))
+    except Exception as e:
+        print("  %-14s ERROR %s" % (p, e))
+PY
+
+say "进程表（PPID 应为 supervisord 的 pid）："
+ps -eo pid,ppid,args | grep -E '[b]ash /root/(tunnel-remote|keepalive)' | tee -a "$LOG"
+
+say "===== 迁移结束 ====="
