@@ -22,7 +22,17 @@ say() { printf '[%(%F %T)T] %s\n' -1 "$*" | tee -a "$LOG"; }
 
 say "===== 开始迁移 ====="
 
-# 1) 自动发现 include 目录 / socket / supervisord 配置（带 %(ENV_XXX)s 展开式）
+# 1) 找出 supervisord 配置里的**所有** include 目录（可能不止一个）。
+#
+# 坑（2026-12 实测）：CloudStudio 的 include 行有两个目录：
+#   files = %(ENV_IDE_EDITOR_SERVER_DIR)s_run/supervisord-conf/*.conf /usr/local/share/supervisor/*.conf
+# 第一个（平台目录，%ENV 展开后）**在容器重建时会被清空**，只剩平台自己的
+# vs-code.conf；第二个 /usr/local/share/supervisor 是**持久的**（重建后还在）。
+#
+# 第一次迁移时只把配置放进第一个目录 → 容器重建后配置没了 → supervisord
+# 拉不起 tunnel-remote/keepalive → WB1 断了 39 小时（watchdog 告警 474 次）。
+#
+# 所以：必须把配置放到**持久**的那个目录；如果分不清哪个持久，就两个都放。
 SCONF=$(ps -eo args | sed -n 's#.*supervisord -c \([^ ]*\).*#\1#p' | head -1)
 if [ -z "${SCONF:-}" ] || [ ! -f "$SCONF" ]; then
     say "!! 找不到 supervisord 配置（进程里没有 supervisord -c ...）"
@@ -30,18 +40,31 @@ if [ -z "${SCONF:-}" ] || [ ! -f "$SCONF" ]; then
 fi
 say "supervisord.conf = $SCONF"
 
-INCDIR=$(sed -n 's/^files *= *//p' "$SCONF" | tr ' ' '\n' | grep -v '^$' \
-         | sed 's#/[^/]*$##' | tail -1)
-[ -d "${INCDIR:-}" ] || INCDIR=/usr/local/share/supervisor
-# include 路径里可能带 %(ENV_XXX)s：从 PID1 环境取值展开
-if printf '%s' "$INCDIR" | grep -q '%('; then
-    V=$(printf '%s' "$INCDIR" | sed -n 's/.*%(\\(ENV_[A-Za-z0-9_]*\\))s.*/\\1/p')
-    if [ -n "$V" ]; then
-        VAL=$(tr '\0' '\n' < /proc/1/environ | grep "^$V=" | cut -d= -f2)
-        INCDIR=$(printf '%s' "$INCDIR" | sed "s#%($V)s#$VAL#g")
+INCDIRS=""
+for d in $(sed -n 's/^files *= *//p' "$SCONF" | tr ' ' '\n' | grep -v '^$' | sed 's#/[^/]*$##'); do
+    # 展开 %(ENV_XXX)s
+    if printf '%s' "$d" | grep -q '%('; then
+        V=$(printf '%s' "$d" | sed -n 's/.*%(\\(ENV_[A-Za-z0-9_]*\\))s.*/\\1/p')
+        if [ -n "$V" ]; then
+            VAL=$(tr '\0' '\n' < /proc/1/environ | grep "^$V=" | cut -d= -f2)
+            d=$(printf '%s' "$d" | sed "s#%($V)s#$VAL#g")
+        fi
     fi
-fi
-say "include 目录 = $INCDIR"
+    [ -d "$d" ] && INCDIRS="$INCDIRS $d"
+done
+[ -z "$INCDIRS" ] && INCDIRS=" /usr/local/share/supervisor"
+say "include 目录:$INCDIRS"
+
+# 持久目录的判据：看目录里有没有「平台之外的旧文件」（mtime 早于本次容器启动）。
+# 简单起见：优先用 /usr/local/share/supervisor（平台持久目录），两个都放最保险。
+PERSIST_DIR=""
+for d in $INCDIRS; do
+    case "$d" in
+        /usr/local/share/supervisor*) PERSIST_DIR="$d" ;;
+    esac
+done
+[ -z "$PERSIST_DIR" ] && PERSIST_DIR=$(echo $INCDIRS | awk '{print $NF}')
+say "持久 include 目录 = $PERSIST_DIR"
 
 SOCK=$(grep -m1 '^serverurl=unix://' "$SCONF" | sed 's#^serverurl=unix://##; s# *;.*##')
 case "$SOCK" in
@@ -51,17 +74,26 @@ esac
 SOCK="${SOCK:-/var/run/supervisor.sock}"
 say "socket = $SOCK"
 
-CONF="$INCDIR/reverse-tunnel-supervisor.conf"
+# 2) 确认源配置存在，并把它复制到**所有** include 目录（尤其持久的那个）
 RELOAD=/root/supervisor-reload.py
+SRC_CONF=/root/reverse-tunnel-supervisor.conf
 
-# 2) 确认文件都在
-if [ ! -f "$CONF" ]; then
-    say "!! 缺少 $CONF（先把 scripts/reverse-tunnel-supervisor.conf 放进去）"
+if [ ! -f "$SRC_CONF" ]; then
+    say "!! 缺少 $SRC_CONF（先把 scripts/reverse-tunnel-supervisor.conf 拷到 /root/）"
     exit 1
 fi
 if [ ! -f "$RELOAD" ]; then
     say "!! 缺少 $RELOAD（先放 scripts/supervisor-reload.py）"
     exit 1
+fi
+
+for d in $INCDIRS; do
+    cp "$SRC_CONF" "$d/reverse-tunnel-supervisor.conf" && say "  已放入 $d"
+done
+
+# 持久目录也单独确认一次（防止 INCDIRS 解析漏掉）
+if [ -d "$PERSIST_DIR" ] && [ ! -f "$PERSIST_DIR/reverse-tunnel-supervisor.conf" ]; then
+    cp "$SRC_CONF" "$PERSIST_DIR/reverse-tunnel-supervisor.conf" && say "  已放入 $PERSIST_DIR"
 fi
 
 # 3) 停掉手动起的守护（它们持有 flock，不先停 supervisord 拉不起来）

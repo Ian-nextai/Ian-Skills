@@ -149,6 +149,17 @@ ps -eo pid,ppid,args | grep -E '[b]ash /root/(tunnel-remote|keepalive)'
 > 清理：`kill <孤儿pid>`（detach 执行，否则断自己会话）。
 > `scripts/migrate-to-supervisor.sh` 已内置这步。详见 `references/keepalive.md` §8。
 
+> ⚠️ **配置必须放进持久的 include 目录**：supervisord 的 include 行可能有
+> **两个**目录，其中一个（`%ENV` 展开的平台目录）**容器重建时会被清空**。
+> 实测 WB1 因此断了 39 小时（watchdog 告警 474 次）。
+> 判断持久性的方法：看目录里有没有 **mtime 早于本次容器启动**的文件。
+> 常见持久目录是 `/usr/local/share/supervisor/`，**两个都放最保险**：
+> ```bash
+> cp /root/reverse-tunnel-supervisor.conf /usr/local/share/supervisor/
+> cp /root/reverse-tunnel-supervisor.conf "$IDE_EDITOR_SERVER_DIR"run/supervisord-conf/
+> ```
+> 详见 `references/keepalive.md` §8。
+
 > 迁移脚本**必须 detach**（它要停掉你正在用的隧道）。
 > 具体做法与 `scripts/migrate-to-supervisor.sh` 的实现见
 > `references/keepalive.md` §8。

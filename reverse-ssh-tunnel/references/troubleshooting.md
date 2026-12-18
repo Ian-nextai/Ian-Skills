@@ -119,7 +119,7 @@ ssh ... 127.0.0.1 'hostname' && ssh ... 127.0.0.1 'touch /root/.ssh/.keep_from'
    case "$SOCK" in *'%('*) SOCK=$(find / -maxdepth 5 -name '*supervisor*.sock' 2>/dev/null | grep -v '/\.oldroot/' | head -1) ;; esac
    ```
 
-   本环境实测解析结果：`INCDIR=/usr/local/share/supervisor`、`SOCK=/.PlnPyKFp4CRfFtgC1_run/cs-supervisor.sock`。
+   本环境实测解析结果：`INCDIR=/usr/local/share/supervisor`、`SOCK=/opt/ide_run/cs-supervisor.sock`。
 
 2. **重建会连脚本一起抹掉**。放在 A 上的"一键重建脚本"在容器重建后并不存在，
    所以重建脚本必须存在 **B** 上，需要时再贴进新容器。模板见 `scripts/a-side-rebuild.sh`。

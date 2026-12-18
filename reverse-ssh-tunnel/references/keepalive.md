@@ -416,8 +416,8 @@ echo "conf: $SCONF"
 grep -n 'files' "$SCONF"
 # 若看到 %(ENV_IDE_EDITOR_SERVER_DIR)s_run/supervisord-conf/*.conf
 tr '\0' '\n' < /proc/1/environ | grep IDE_EDITOR_SERVER_DIR
-# 实测：IDE_EDITOR_SERVER_DIR=/.PlnPyKFp4CRfFtgC1
-# 于是 include 目录 = /.PlnPyKFp4CRfFtgC1_run/supervisord-conf
+# 实测：IDE_EDITOR_SERVER_DIR=/opt/ide
+# 于是 include 目录 = /opt/ide_run/supervisord-conf
 ```
 
 **2) 放配置文件**（模板 `scripts/reverse-tunnel-supervisor.conf`）
@@ -480,7 +480,7 @@ ps -eo pid,ppid,args | grep '[b]ash /root/tunnel-remote.sh'
 - **supervisord 自己也会被容器重启带走**，但它由平台的启动脚本重新拉起（它本来就是
   PID1 的后代），所以 `autostart=true` 的 program 会跟着起来。
 - **include 目录在重建后是否保留**：实测 `/root` 保住了，include 目录
-  （`/.PlnPyKFp4CRfFtgC1_run/supervisord-conf/`）也保住了。若平台彻底重装镜像，
+  （`/var/run/ide-run/supervisord-conf/`）也保住了。若平台彻底重装镜像，
   可能都会丢——那种情况仍需要 `a-rebuild.sh` 完整重建，重建完记得再跑一次迁移。
 - **迁移脚本重复执行是安全的**（幂等）。
 
@@ -546,3 +546,57 @@ for pid in $(ps -eo pid,ppid,args | awk '/^ *[0-9]+ +1 ssh -N -T/ {print $1}'); 
     ps -o args= -p "$pid" | grep -qF "$TARGET_IP" && kill "$pid"
 done
 ```
+
+### 迁移后另一个坑：include 目录不是持久的
+
+**现象**：迁移成功、验证通过、跑了一天多。然后容器被平台重建（hostname 变了），
+**隧道又断了**，supervisord 里 `tunnel-remote` / `keepalive` 两个 program 不见了。
+
+**根因**：CloudStudio 的 supervisord include 行有**两个**目录：
+
+```ini
+files = %(ENV_IDE_EDITOR_SERVER_DIR)s_run/supervisord-conf/*.conf /usr/local/share/supervisor/*.conf
+```
+
+| 目录 | 持久性 | 说明 |
+|---|---|---|
+| `/var/run/ide-run/supervisord-conf/`（`%ENV` 展开） | ❌ **容器重建时被清空** | 只剩平台自己的 `vs-code.conf` |
+| `/usr/local/share/supervisor/` | ✅ **持久** | 重建后旧文件都还在（mtime 还是几个月前） |
+
+第一次迁移时（脚本取 include 行的**最后一个**目录……但实际放到的是第一个），
+配置落在会被清空的目录里 → 重建后没了 → supervisord 拉不起 program。
+
+**实测证据**（WB1，2026-12-18）：
+
+```
+/var/run/ide-run/supervisord-conf/  → 只剩 vs-code.conf（Dec 17 15:41 重建）
+/usr/local/share/supervisor/               → 4 个旧 conf 都在（Nov 16/18）
+```
+
+**怎么判断哪个是持久目录**：
+
+```bash
+# 看 include 行的两个目录，哪个里面有「早于本次容器启动」的文件
+ls -la /usr/local/share/supervisor/     # 有几个月前的文件 → 持久
+ls -la /var/run/.../supervisord-conf/   # 只有今天的 → 会被重置
+```
+
+**修法**：把 `reverse-tunnel-supervisor.conf` 复制到**所有** include 目录，尤其持久那个：
+
+```bash
+cp /root/reverse-tunnel-supervisor.conf /usr/local/share/supervisor/
+cp /root/reverse-tunnel-supervisor.conf /var/run/ide-run/supervisord-conf/
+```
+
+`scripts/migrate-to-supervisor.sh` 已改为：解析 include 行的**全部**目录，
+逐个复制，并优先确认 `/usr/local/share/supervisor` 里也有一份。
+
+**如果重建后还是丢了配置**，恢复只要两步（`/root` 里的源文件还在）：
+
+```bash
+cp /root/reverse-tunnel-supervisor.conf /usr/local/share/supervisor/
+python3 /root/supervisor-reload.py <socket> tunnel-remote keepalive
+```
+
+**教训**：判断"配置放对地方了吗"的标准不是"现在能用"，而是
+"**放进去的文件 mtime 比容器启动时间早**"——只有这种目录才是真正持久的。
